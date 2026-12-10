@@ -1,0 +1,9 @@
+kokoro-cli
+Copyright 2026 the kokoro-rust-mlx authors
+
+The design of this command-line program (one WAV for a text file of lines, a parallel frontend
+feeding an in-order model stage, per-line output) follows kokoro-rust by Misha Denil
+(https://github.com/mdenil/kokoro-rust, Apache License 2.0, commit
+f6f6dbc903fb46752ee661d0877d783a91209d38), in particular src/cli.rs, src/ordered.rs and
+src/wav.rs. src/wav.rs adapts the canonical WAV header writer of kokoro-rust's src/wav.rs; its
+float -> PCM_16 conversion was re-derived here to match soundfile/libsndfile 1.2.2 exactly.

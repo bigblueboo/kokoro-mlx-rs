@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kokoro MLX — optimisation journal</title>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #faf9f6; --surface-1: #ffffff; --border: #e4e2dc;
+  --text-primary: #191919; --text-secondary: #666666; --grid: #ececec;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
+  --good: #008a17; --target: #8a8a8a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #121212; --surface-1: #191919; --border: #2e2e2e;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #2a2a2a;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
+    --good: #0aac23; --target: #7a7a7a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text-primary);
+  font: 16px/1.55 Georgia, "Iowan Old Style", "Times New Roman", serif; }
+main { max-width: 860px; margin: 0 auto; padding: 32px 16px 80px; }
+h1 { font-size: 30px; line-height: 1.2; margin: 0 0 6px; font-weight: 600; }
+h2 { font-size: 20px; margin: 40px 0 12px; font-weight: 600; }
+h3 { font-size: 17px; margin: 0 0 4px; font-weight: 600; }
+.sub, .meta, table, .legend, .tip, .tiles { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; }
+.sub { color: var(--text-secondary); font-size: 14px; margin: 0 0 24px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile .k { font-size: 12px; color: var(--text-secondary); }
+.tile .v { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .d { font-size: 13px; color: var(--text-secondary); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--text-secondary); margin-bottom: 8px; }
+.legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+.chartwrap { position: relative; }
+svg { display: block; width: 100%; height: auto; }
+svg text { font: 12px -apple-system, "Helvetica Neue", Arial, sans-serif; fill: var(--text-secondary); }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.12); display: none; min-width: 190px; }
+.tip b { display: block; margin-bottom: 4px; color: var(--text-primary); }
+.tip div { display: flex; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--text-secondary); font-weight: 500; }
+td small { color: var(--text-secondary); }
+.entry { padding: 16px 0; border-bottom: 1px solid var(--border); }
+.entry .meta { font-size: 12px; color: var(--text-secondary); margin-bottom: 4px; }
+.entry p, .entry ul { margin: 6px 0; }
+.entry ul { padding-left: 20px; }
+code { font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Kokoro in Rust on MLX — optimisation journal</h1>
+<p class="sub" id="sub">Loading…</p>
+<div class="tiles" id="tiles"></div>
+
+<h2>Time relative to the True Performance Baseline</h2>
+<div class="card">
+  <div class="legend" id="legend"></div>
+  <div class="chartwrap"><svg id="chart" viewBox="0 0 820 340" role="img" aria-label="Benchmark time as a percentage of the baseline, per checkpoint"></svg><div class="tip" id="tip"></div></div>
+  <p class="sub" style="margin:8px 0 0">Each line is one benchmark's time as a percentage of its baseline (lower is faster). The dashed line is the 2× goal (50%). Exact values are in the table below.</p>
+</div>
+
+<h2>All benchmarks</h2>
+<div class="card scroll"><table id="table"></table></div>
+
+<h2>Journal</h2>
+<div id="entries"></div>
+</main>
+<script>
+fetch('data.json?' + Date.now()).then(r => r.json()).then(render);
+const SVGNS = 'http://www.w3.org/2000/svg';
+function el(n, a, t) { const e = document.createElementNS(SVGNS, n); for (const k in a) e.setAttribute(k, a[k]); if (t != null) e.textContent = t; return e; }
+function fmt(v, unit) { return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + unit; }
+function render(d) {
+  document.getElementById('sub').textContent = d.subtitle + ' · updated ' + d.updated;
+  const cps = d.checkpoints, last = cps[cps.length - 1], base = cps[0];
+  // tiles
+  const tiles = document.getElementById('tiles');
+  d.benches.filter(b => b.headline).forEach(b => {
+    const v = last.values[b.key], b0 = base.values[b.key];
+    const t = document.createElement('div'); t.className = 'card tile';
+    t.innerHTML = `<div class="k">${b.name}</div><div class="v">${fmt(v, b.unit)}</div><div class="d">${(b0 / v).toFixed(2)}× vs baseline ${fmt(b0, b.unit)} · goal ${fmt(b0 / 2, b.unit)}</div>`;
+    tiles.appendChild(t);
+  });
+  // chart
+  const series = d.benches.filter(b => b.chart);
+  const colors = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)'];
+  const lg = document.getElementById('legend');
+  series.forEach((s, i) => { const sp = document.createElement('span'); sp.innerHTML = `<i style="background:${colors[i]}"></i>${s.name}`; lg.appendChild(sp); });
+  const tg = document.createElement('span'); tg.innerHTML = `<i style="background:var(--target)"></i>2× goal`; lg.appendChild(tg);
+  const svg = document.getElementById('chart'), W = 820, H = 340, L = 44, R = 20, T = 12, B = 46;
+  const n = cps.length, xs = i => n === 1 ? L + (W - L - R) / 2 : L + (W - L - R) * i / (n - 1);
+  const pct = (s, c) => c.values[s.key] == null ? null : 100 * c.values[s.key] / base.values[s.key];
+  let lo = 40; series.forEach(s => cps.forEach(c => { const p = pct(s, c); if (p != null) lo = Math.min(lo, Math.floor(p / 10) * 10 - 10); })); lo = Math.max(0, lo);
+  const hi = 110, ys = p => T + (H - T - B) * (hi - p) / (hi - lo);
+  for (let p = lo; p <= hi; p += 10) { svg.appendChild(el('line', { x1: L, x2: W - R, y1: ys(p), y2: ys(p), stroke: 'var(--grid)', 'stroke-width': 1 })); svg.appendChild(el('text', { x: L - 8, y: ys(p) + 4, 'text-anchor': 'end' }, p + '%')); }
+  svg.appendChild(el('line', { x1: L, x2: W - R, y1: ys(50), y2: ys(50), stroke: 'var(--target)', 'stroke-width': 1.5, 'stroke-dasharray': '5 4' }));
+  cps.forEach((c, i) => { const a = n > 1 && i === 0 ? 'start' : n > 1 && i === n - 1 ? 'end' : 'middle'; svg.appendChild(el('text', { x: xs(i), y: H - B + 18, 'text-anchor': a }, c.label)); svg.appendChild(el('text', { x: xs(i), y: H - B + 33, 'text-anchor': a }, c.time)); });
+  series.forEach((s, si) => {
+    const pts = cps.map((c, i) => [xs(i), pct(s, c)]).filter(p => p[1] != null);
+    if (pts.length > 1) svg.appendChild(el('path', { d: pts.map((p, i) => (i ? 'L' : 'M') + p[0] + ' ' + ys(p[1])).join(' '), fill: 'none', stroke: colors[si], 'stroke-width': 2, 'stroke-linejoin': 'round' }));
+    pts.forEach(p => svg.appendChild(el('circle', { cx: p[0], cy: ys(p[1]), r: 4, fill: colors[si], stroke: 'var(--surface-1)', 'stroke-width': 2 })));
+  });
+  const cross = el('line', { y1: T, y2: H - B, stroke: 'var(--text-secondary)', 'stroke-width': 1, visibility: 'hidden' }); svg.appendChild(cross);
+  const tip = document.getElementById('tip');
+  svg.addEventListener('pointermove', e => {
+    const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width;
+    let bi = 0; cps.forEach((c, i) => { if (Math.abs(xs(i) - x) < Math.abs(xs(bi) - x)) bi = i; });
+    cross.setAttribute('x1', xs(bi)); cross.setAttribute('x2', xs(bi)); cross.setAttribute('visibility', 'visible');
+    tip.innerHTML = `<b>${cps[bi].label}</b>` + series.map((s, i) => { const v = cps[bi].values[s.key]; return v == null ? '' : `<div><span><i style="display:inline-block;width:8px;height:8px;border-radius:4px;background:${colors[i]};margin-right:6px"></i>${s.name}</span><span>${fmt(v, s.unit)} · ${pct(s, cps[bi]).toFixed(0)}%</span></div>`; }).join('');
+    tip.style.display = 'block';
+    const px = xs(bi) * r.width / W; tip.style.left = Math.min(Math.max(0, px + 12), r.width - 210) + 'px'; tip.style.top = '8px';
+  });
+  svg.addEventListener('pointerleave', () => { tip.style.display = 'none'; cross.setAttribute('visibility', 'hidden'); });
+  // table
+  const tb = document.getElementById('table');
+  tb.innerHTML = '<tr><th>Benchmark</th>' + cps.map(c => `<th>${c.label}</th>`).join('') + '<th>2× goal</th></tr>' +
+    d.benches.map(b => `<tr><td>${b.name}</td>` + cps.map((c, i) => { const v = c.values[b.key]; if (v == null) return '<td>—</td>'; return `<td>${fmt(v, b.unit)}${i ? ` <small>${(base.values[b.key] / v).toFixed(2)}×</small>` : ''}</td>`; }).join('') + `<td>${fmt(base.values[b.key] / 2, b.unit)}</td></tr>`).join('');
+  // entries
+  document.getElementById('entries').innerHTML = d.entries.slice().reverse().map(e => `<div class="entry"><div class="meta">${e.time}</div><h3>${e.title}</h3>${e.body}</div>`).join('');
+}
+</script>
+</body>
+</html>

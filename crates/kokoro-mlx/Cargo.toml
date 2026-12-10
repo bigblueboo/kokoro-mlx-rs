@@ -1,0 +1,20 @@
+[package]
+name = "kokoro-mlx"
+description = "Kokoro-82M inference engine in Rust on MLX for Apple Silicon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+mlx-rs.workspace = true
+# only for the MLX version check (`model::mlx_version`); pinned with mlx-rs in the workspace
+mlx-sys.workspace = true
+# CPU text side: intra-op parallelism (attention heads, elementwise, column-split GEMMs).
+rayon = "1"
+
+[dev-dependencies]
+# Text-side bench/tests map corpus phoneme strings to token ids.
+kokoro-frontend = { path = "../kokoro-frontend" }

@@ -1,0 +1,15 @@
+[package]
+name = "kokoro-frontend"
+description = "Native English text frontend (misaki-compatible G2P) for Kokoro-82M"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+fancy-regex = "0.19.2"
+unicode-normalization = "0.1.25"
+libloading = "0.9.0"
+sha2 = "0.11.0"

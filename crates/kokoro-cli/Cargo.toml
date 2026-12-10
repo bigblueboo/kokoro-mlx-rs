@@ -1,0 +1,18 @@
+[package]
+name = "kokoro-cli"
+description = "Command-line text-to-speech with Kokoro-82M on MLX (Apple Silicon)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kokoro"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+mlx-rs.workspace = true
+kokoro-frontend = { path = "../kokoro-frontend" }
+kokoro-mlx = { path = "../kokoro-mlx" }

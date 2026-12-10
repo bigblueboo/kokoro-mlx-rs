@@ -1,0 +1,21 @@
+# Python reference / benchmark environment (oracle/.venv, Python 3.12, macOS arm64).
+# Pinned to the versions the baselines in bench/BASELINE.md were measured with.
+#   uv venv -p 3.12 oracle/.venv && uv pip install -p oracle/.venv/bin/python -r oracle/requirements.txt
+torch==2.15.0
+kokoro==0.9.4
+misaki==0.9.4
+spacy==3.8.18
+en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+espeakng-loader==0.2.4
+phonemizer-fork==3.3.2
+num2words==0.5.14
+transformers==5.27.0
+huggingface-hub==2.6.0
+loguru==0.8.0
+mlx==0.32.5
+mlx-metal==0.32.5
+mlx-audio==0.6.10
+numpy==2.5.5
+scipy==1.18.1
+soundfile==0.14.0
+safetensors==0.8.0

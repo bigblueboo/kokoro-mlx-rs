@@ -1,0 +1,12 @@
+/target
+/reference
+/oracle/.venv
+/oracle/ane_spike
+/oracle/lowrank_probe
+/fixtures
+/bench/results
+/bench/out
+/.claude
+__pycache__
+*.pyc
+.DS_Store

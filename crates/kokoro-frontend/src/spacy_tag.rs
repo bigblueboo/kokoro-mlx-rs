@@ -1,0 +1,411 @@
+//! en_core_web_sm 3.8.0 lexical features + tok2vec (HashEmbed CNN) + tagger softmax, from the pinned
+//! weights exported by scripts/frontend/export_spacy_assets.py. Semantics follow spaCy 3.8 / thinc 8:
+//! - features [NORM, PREFIX, SUFFIX, SHAPE, SPACY, IS_SPACE]; strings -> StringStore.add ids
+//!   (symbol id if the string is a spaCy symbol, else MurmurHash64A(utf8, seed 1); "" -> 0);
+//! - NORM = special-case NORM | lexeme_norm table (keyed by string id) | BASE_NORMS | lower();
+//! - HashEmbed: MurmurHash3_x86_128_uint64(id, seed) -> 4 u32 keys % nV, rows summed in key order;
+//! - maxout = max_p (x W[o,p]^T + b[o,p]); layernorm var + 1e-8;
+//! - the 4 residual expand_window blocks run over the doc flattened with 4 zero pad rows on each
+//!   side (thinc with_array pad=4): the pad rows evolve through the blocks and feed the edge tokens.
+//!
+//! Derived from src/frontend/spacy_tag.rs of mdenil/kokoro-rust (Apache-2.0; see NOTICE). Changed
+//! here: the maxout layers run batched over a line (token-blocked, 8-accumulator f64 dot products
+//! with weights widened to f64 at load) instead of one scalar f64 dot product per token, ~4.7x faster.
+
+use super::pystr;
+use super::spacy_tok::{py_isspace, Tok};
+use anyhow::{ensure, Context, Result};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub const WIDTH: usize = 96;
+const NP: usize = 3;
+const PAD: usize = 4;
+const SEEDS: [u32; 6] = [8, 9, 10, 11, 12, 13];
+
+pub fn murmurhash64a(key: &[u8], seed: u64) -> u64 {
+    const M: u64 = 0xc6a4a7935bd1e995;
+    const R: u32 = 47;
+    let len = key.len();
+    let mut h = seed ^ (len as u64).wrapping_mul(M);
+    let mut chunks = key.chunks_exact(8);
+    for c in &mut chunks {
+        let mut k = u64::from_le_bytes(c.try_into().unwrap());
+        k = k.wrapping_mul(M);
+        k ^= k >> R;
+        k = k.wrapping_mul(M);
+        h ^= k;
+        h = h.wrapping_mul(M);
+    }
+    let tail = chunks.remainder();
+    if !tail.is_empty() {
+        for (i, &b) in tail.iter().enumerate() {
+            h ^= (b as u64) << (8 * i);
+        }
+        h = h.wrapping_mul(M);
+    }
+    h ^= h >> R;
+    h = h.wrapping_mul(M);
+    h ^= h >> R;
+    h
+}
+
+/// thinc numpy_ops.pyx MurmurHash3_x86_128_uint64 (verbatim arithmetic).
+pub fn murmur3_u64(val: u64, seed: u32) -> [u32; 4] {
+    let mut h1: u64 = val;
+    h1 = h1.wrapping_mul(0x87c37b91114253d5);
+    h1 = h1.rotate_left(31);
+    h1 = h1.wrapping_mul(0x4cf5ad432745937f);
+    h1 ^= seed as u64;
+    h1 ^= 8;
+    let mut h2: u64 = seed as u64;
+    h2 ^= 8;
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    let fmix = |mut h: u64| {
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51afd7ed558ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+        h ^= h >> 33;
+        h
+    };
+    h1 = fmix(h1);
+    h2 = fmix(h2);
+    h1 = h1.wrapping_add(h2);
+    h2 = h2.wrapping_add(h1);
+    [h1 as u32, (h1 >> 32) as u32, h2 as u32, (h2 >> 32) as u32]
+}
+
+/// spaCy lex_attrs.word_shape.
+pub fn word_shape(text: &str) -> String {
+    if text.chars().count() >= 100 {
+        return "LONG".into();
+    }
+    let mut shape = String::new();
+    let mut last: Option<char> = None;
+    let mut seq = 0;
+    for c in text.chars() {
+        let sc = if pystr::char_isalpha(c) {
+            if pystr::char_isupper(c) {
+                'X'
+            } else {
+                'x'
+            }
+        } else if pystr::char_isdigit(c) {
+            'd'
+        } else {
+            c
+        };
+        if Some(sc) == last {
+            seq += 1;
+        } else {
+            seq = 0;
+            last = Some(sc);
+        }
+        if seq < 4 {
+            shape.push(sc);
+        }
+    }
+    shape
+}
+
+/// Maxout layer. Products of two f32 values are exact in f64 and are accumulated in f64 (the
+/// result is rounded to f32 once), so the output is within one f32 rounding of the exact value
+/// whatever the summation order; spaCy's own f32 BLAS sums are further from it than that.
+struct Maxout {
+    w: Vec<f64>, // [nO, nP, nI], widened once at load
+    b: Vec<f32>, // [nO, nP]
+    ni: usize,
+}
+
+/// Tokens per register block in `Maxout::forward_batch` (each weight row is reused this often).
+const TB: usize = 4;
+/// Independent accumulators per dot product (breaks the floating-point add dependency chain).
+const LANES: usize = 8;
+
+/// TB dot products of one weight row with TB input rows, LANES partial sums each (fixed order:
+/// the result for a row does not depend on which other rows share its block).
+#[inline(always)]
+fn dot_block(xs: [&[f64]; TB], w: &[f64]) -> [f64; TB] {
+    let mut acc = [[0f64; LANES]; TB];
+    let n = w.len() / LANES * LANES;
+    for i in (0..n).step_by(LANES) {
+        let wc = &w[i..i + LANES];
+        for k in 0..TB {
+            let xc = &xs[k][i..i + LANES];
+            for l in 0..LANES {
+                acc[k][l] = xc[l].mul_add(wc[l], acc[k][l]);
+            }
+        }
+    }
+    let mut out = [0f64; TB];
+    for k in 0..TB {
+        let mut s = 0f64;
+        for l in 0..LANES {
+            s += acc[k][l];
+        }
+        for i in n..w.len() {
+            s += xs[k][i] * w[i];
+        }
+        out[k] = s;
+    }
+    out
+}
+
+impl Maxout {
+    /// x: [n, ni] (f32 values held in f64), out: [n, WIDTH].
+    fn forward_batch(&self, x: &[f64], n: usize, out: &mut [f32]) {
+        let ni = self.ni;
+        debug_assert!(x.len() == n * ni && out.len() == n * WIDTH);
+        for t0 in (0..n).step_by(TB) {
+            let tb = TB.min(n - t0);
+            // a partial block repeats its first row; the extra results are discarded
+            let xs: [&[f64]; TB] = std::array::from_fn(|k| {
+                let t = t0 + if k < tb { k } else { 0 };
+                &x[t * ni..(t + 1) * ni]
+            });
+            for o in 0..WIDTH {
+                let mut best = [f32::NEG_INFINITY; TB];
+                for p in 0..NP {
+                    let w = &self.w[(o * NP + p) * ni..(o * NP + p + 1) * ni];
+                    let d = dot_block(xs, w);
+                    for k in 0..TB {
+                        let v = d[k] as f32 + self.b[o * NP + p];
+                        if v > best[k] {
+                            best[k] = v;
+                        }
+                    }
+                }
+                for k in 0..tb {
+                    out[(t0 + k) * WIDTH + o] = best[k];
+                }
+            }
+        }
+    }
+}
+
+struct LayerNorm {
+    g: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl LayerNorm {
+    fn forward(&self, x: &mut [f32]) {
+        let n = x.len() as f64;
+        let mu = x.iter().map(|&v| v as f64).sum::<f64>() / n;
+        let var = x.iter().map(|&v| (v as f64 - mu).powi(2)).sum::<f64>() / n + 1e-8;
+        let inv = var.powf(-0.5);
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = (((*v as f64 - mu) * inv) as f32) * self.g[i] + self.b[i];
+        }
+    }
+}
+
+pub struct Tagger {
+    pub labels: Vec<String>,
+    symbols: HashMap<String, u64>,
+    /// lexeme_norm Lookups table: keys are get_string_id(word)
+    lexeme_norm: HashMap<u64, String>,
+    base_norms: HashMap<String, String>,
+    embed: Vec<(Vec<f32>, usize)>, // (E [nV, 96], nV) per column
+    reduce: (Maxout, LayerNorm),
+    blocks: Vec<(Maxout, LayerNorm)>,
+    softmax_w: Vec<f32>, // [nL, 96]
+    softmax_b: Vec<f32>,
+    pad: usize,
+}
+
+/// Per-token tagger output.
+pub struct Tagged {
+    pub tags: Vec<String>,
+    /// tok2vec output [T, 96] (the doc.tensor seam)
+    pub tensor: Vec<f32>,
+    /// tagger scores [T, nL] as `tagger.model.predict` returns them: LOGITS (thinc Softmax with
+    /// softmax_normalize=False skips normalisation at inference); tags = argmax
+    pub scores: Vec<f32>,
+}
+
+impl Tagger {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let read = |f: &str| -> Result<serde_json::Value> {
+            serde_json::from_str(&std::fs::read_to_string(dir.join(f)).with_context(|| format!("reading {f}"))?).with_context(|| format!("parsing {f}"))
+        };
+        let structure = read("model_structure.json")?;
+        let labels: Vec<String> = structure["labels"].as_array().context("labels")?.iter().map(|l| l.as_str().unwrap_or_default().to_string()).collect();
+        let symbols = read("symbols.json")?.as_object().context("symbols")?.iter().map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0))).collect();
+        let strmap = |v: &serde_json::Value| -> HashMap<String, String> {
+            v.as_object().map(|o| o.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())).collect()).unwrap_or_default()
+        };
+        let lexeme_norm = strmap(&read("lookups.json")?["lexeme_norm"])
+            .into_iter()
+            .map(|(k, v)| Ok((k.parse::<u64>().context("lexeme_norm key")?, v)))
+            .collect::<Result<HashMap<u64, String>>>()?;
+        let base_norms = strmap(&read("base_norms.json")?);
+        let st = crate::st::load(&dir.join("tagger_weights.safetensors"))?;
+        let get = |k: &str| -> Result<Vec<f32>> { Ok(st.get(k).with_context(|| format!("missing {k}"))?.f32()?.to_vec()) };
+        let mut embed = vec![];
+        for (node, nv) in [(28, 5000), (30, 1000), (32, 2500), (34, 2500), (36, 50), (38, 50)] {
+            let e = get(&format!("tok2vec.{node}.hashembed.E"))?;
+            ensure!(e.len() == nv * WIDTH, "hashembed {node} shape");
+            embed.push((e, nv));
+        }
+        let maxout = |node: usize, ni: usize| -> Result<Maxout> {
+            let w = get(&format!("tok2vec.{node}.maxout.W"))?;
+            ensure!(w.len() == WIDTH * NP * ni, "maxout {node} shape");
+            Ok(Maxout { w: w.into_iter().map(f64::from).collect(), b: get(&format!("tok2vec.{node}.maxout.b"))?, ni })
+        };
+        let ln = |node: usize| -> Result<LayerNorm> {
+            Ok(LayerNorm { g: get(&format!("tok2vec.{node}.layernorm.G"))?, b: get(&format!("tok2vec.{node}.layernorm.b"))? })
+        };
+        let reduce = (maxout(39, 6 * WIDTH)?, ln(40)?);
+        let mut blocks = vec![];
+        for (m, l) in [(57, 58), (59, 60), (61, 62), (63, 64)] {
+            blocks.push((maxout(m, 3 * WIDTH)?, ln(l)?));
+        }
+        let softmax_w = get("tagger.3.softmax.W")?;
+        let softmax_b = get("tagger.3.softmax.b")?;
+        ensure!(softmax_w.len() == labels.len() * WIDTH && softmax_b.len() == labels.len(), "softmax shape");
+        Ok(Self { labels, symbols, lexeme_norm, base_norms, embed, reduce, blocks, softmax_w, softmax_b, pad: PAD })
+    }
+
+    /// Test-only negative controls (each must break oracle agreement): "no_symbols", "no_lexeme_norm",
+    /// "no_pad" (thinc with_array pad=4 -> 0).
+    #[doc(hidden)]
+    pub fn negative_control(&mut self, which: &str) {
+        match which {
+            "no_symbols" => self.symbols.clear(),
+            "no_lexeme_norm" => self.lexeme_norm.clear(),
+            "no_pad" => self.pad = 0,
+            _ => panic!("unknown negative control {which}"),
+        }
+    }
+
+    /// StringStore.add(s)
+    pub fn string_id(&self, s: &str) -> u64 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.symbols.get(s) {
+            return id;
+        }
+        murmurhash64a(s.as_bytes(), 1)
+    }
+
+    pub fn norm(&self, t: &Tok) -> String {
+        if let Some(n) = &t.norm {
+            return n.clone();
+        }
+        if let Some(n) = self.lexeme_norm.get(&self.string_id(&t.text)) {
+            return n.clone();
+        }
+        if let Some(n) = self.base_norms.get(&t.text) {
+            return n.clone();
+        }
+        pystr::lower(&t.text)
+    }
+
+    pub fn features(&self, t: &Tok) -> [u64; 6] {
+        let chars: Vec<char> = t.text.chars().collect();
+        let prefix: String = chars.iter().take(1).collect();
+        let suffix: String = chars[chars.len().saturating_sub(3)..].iter().collect();
+        let is_space = !chars.is_empty() && chars.iter().all(|&c| py_isspace(c));
+        [
+            self.string_id(&self.norm(t)),
+            self.string_id(&prefix),
+            self.string_id(&suffix),
+            self.string_id(&word_shape(&t.text)),
+            t.space as u64,
+            is_space as u64,
+        ]
+    }
+
+    pub fn tag(&self, toks: &[Tok]) -> Tagged {
+        let ids: Vec<[u64; 6]> = toks.iter().map(|t| self.features(t)).collect();
+        self.forward_ids(&ids)
+    }
+
+    pub fn forward_ids(&self, ids: &[[u64; 6]]) -> Tagged {
+        let n = ids.len();
+        if n == 0 {
+            return Tagged { tags: vec![], tensor: vec![], scores: vec![] };
+        }
+        let rows = n + 2 * self.pad;
+        let mut x = vec![0f32; rows * WIDTH];
+        // embeddings: 6 hashed tables, rows summed in key order, concatenated per token
+        let mut emb = vec![0f64; n * 6 * WIDTH];
+        let mut e32 = [0f32; WIDTH];
+        for (i, f) in ids.iter().enumerate() {
+            for (c, (table, nv)) in self.embed.iter().enumerate() {
+                e32.fill(0.0);
+                for k in murmur3_u64(f[c], SEEDS[c]) {
+                    let row = (k as usize) % nv;
+                    for (d, s) in e32.iter_mut().zip(&table[row * WIDTH..(row + 1) * WIDTH]) {
+                        *d += *s;
+                    }
+                }
+                let dst = &mut emb[(i * 6 + c) * WIDTH..(i * 6 + c + 1) * WIDTH];
+                for (d, s) in dst.iter_mut().zip(&e32) {
+                    *d = *s as f64;
+                }
+            }
+        }
+        {
+            let out = &mut x[self.pad * WIDTH..(self.pad + n) * WIDTH];
+            self.reduce.0.forward_batch(&emb, n, out);
+            for r in out.chunks_exact_mut(WIDTH) {
+                self.reduce.1.forward(r);
+            }
+        }
+        // residual expand_window(1) blocks over all rows (incl. the pad rows)
+        let mut win = vec![0f64; rows * 3 * WIDTH];
+        let mut y = vec![0f32; rows * WIDTH];
+        for (m, l) in &self.blocks {
+            win.fill(0.0);
+            for r in 0..rows {
+                let dst = &mut win[r * 3 * WIDTH..(r + 1) * 3 * WIDTH];
+                if r > 0 {
+                    for (d, s) in dst[..WIDTH].iter_mut().zip(&x[(r - 1) * WIDTH..r * WIDTH]) {
+                        *d = *s as f64;
+                    }
+                }
+                for (d, s) in dst[WIDTH..2 * WIDTH].iter_mut().zip(&x[r * WIDTH..(r + 1) * WIDTH]) {
+                    *d = *s as f64;
+                }
+                if r + 1 < rows {
+                    for (d, s) in dst[2 * WIDTH..].iter_mut().zip(&x[(r + 1) * WIDTH..(r + 2) * WIDTH]) {
+                        *d = *s as f64;
+                    }
+                }
+            }
+            m.forward_batch(&win, rows, &mut y);
+            for (xr, yr) in x.chunks_exact_mut(WIDTH).zip(y.chunks_exact_mut(WIDTH)) {
+                l.forward(yr);
+                for (d, v) in xr.iter_mut().zip(yr.iter()) {
+                    *d += *v;
+                }
+            }
+        }
+        let tensor = x[self.pad * WIDTH..(self.pad + n) * WIDTH].to_vec();
+        let nl = self.labels.len();
+        let mut scores = vec![0f32; n * nl];
+        let mut tags = Vec::with_capacity(n);
+        for i in 0..n {
+            let h = &tensor[i * WIDTH..(i + 1) * WIDTH];
+            let mut logits = vec![0f64; nl];
+            for (j, lg) in logits.iter_mut().enumerate() {
+                let w = &self.softmax_w[j * WIDTH..(j + 1) * WIDTH];
+                *lg = h.iter().zip(w).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() + self.softmax_b[j] as f64;
+            }
+            let mut best = 0;
+            for j in 0..nl {
+                scores[i * nl + j] = logits[j] as f32;
+                if logits[j] > logits[best] {
+                    best = j;
+                }
+            }
+            tags.push(self.labels[best].clone());
+        }
+        Tagged { tags, tensor, scores }
+    }
+}

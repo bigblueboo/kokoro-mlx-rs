@@ -1,0 +1,30 @@
+kokoro-frontend
+Copyright 2026 the kokoro-rust-mlx authors
+
+This crate is derived from the native English text frontend of kokoro-rust by Misha Denil
+(https://github.com/mdenil/kokoro-rust), licensed under the Apache License, Version 2.0,
+at commit f6f6dbc903fb46752ee661d0877d783a91209d38. The following files are adapted from it
+(each file's header names its origin and the changes made here):
+
+  src/espeak.rs, src/g2p.rs, src/lexicon.rs, src/num2words.rs, src/pipeline.rs,
+  src/pystr.rs, src/pyunicode.rs (regenerated), src/spacy_tag.rs, src/spacy_tok.rs  <- src/frontend/
+  src/st.rs                                                                        <- src/st.rs
+  tests/*.rs (unit-level and differential tests)                                   <- tests/frontend_*.rs
+  ../../oracle/frontend/*.py                                                       <- oracle/*.py, bench/make_frontend_*.py
+  ../../scripts/frontend/export_spacy_assets.py                                    <- scripts/export_spacy_assets.py
+  ../../scripts/frontend/prepare_assets.sh                                         <- scripts/prepare_spacy_assets.sh, scripts/fetch_assets.sh
+  ../../oracle/frontend/corpora/{frontend_edge_cases,frontend_link_features}.txt   <- bench/
+
+Main changes: a library API (Frontend / FrontendConfig / Chunk / tokens), upstream-identical
+defaults for words the reference drops and for over-long chunks (both configurable), macOS
+eSpeak NG discovery, and a batched, vectorised CPU tagger (~4.7x faster per token).
+
+Algorithms reimplemented by kokoro-rust (and therefore here) follow these upstream projects:
+  misaki 0.9.4 (Apache-2.0), kokoro 0.9.4 (Apache-2.0), spaCy 3.8 + en_core_web_sm 3.8.0 (MIT),
+  thinc 8 (MIT), phonemizer (GPL-3.0; behaviour only, no code), num2words (LGPL; behaviour
+  only, no code).
+
+Runtime data, not included in this crate: misaki 0.9.4 lexicons (Apache-2.0), en_core_web_sm
+3.8.0 weights and tokenizer data (MIT), and eSpeak NG (GPL-3.0-or-later), which is only ever
+loaded at runtime with dlopen from a separate installation; it is not linked, compiled in,
+bundled or redistributed.

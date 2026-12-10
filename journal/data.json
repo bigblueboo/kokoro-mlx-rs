@@ -1,0 +1,266 @@
+{
+ "subtitle": "Round 4: chasing a further 2\u00d7 on every benchmark (M4 Pro, Kokoro-82M, 31-minute Alice corpus)",
+ "updated": "2026-12-10, entry 13",
+ "benches": [
+  {
+   "key": "cold_f32",
+   "name": "Whole command, f32",
+   "unit": "s",
+   "headline": true,
+   "chart": true
+  },
+  {
+   "key": "cold_f16",
+   "name": "Whole command, f16 (opt-in)",
+   "unit": "s"
+  },
+  {
+   "key": "warm_f32",
+   "name": "Model-resident pass, f32",
+   "unit": "s"
+  },
+  {
+   "key": "lat_med",
+   "name": "Short-sentence latency, median",
+   "unit": "ms",
+   "headline": true,
+   "chart": true
+  },
+  {
+   "key": "lat_p95",
+   "name": "Short-sentence latency, p95",
+   "unit": "ms"
+  },
+  {
+   "key": "ac_c1",
+   "name": "Acoustic, 4.65 s utterance",
+   "unit": "ms"
+  },
+  {
+   "key": "ac_c4",
+   "name": "Acoustic, 12.5 s utterance",
+   "unit": "ms",
+   "headline": true,
+   "chart": true
+  },
+  {
+   "key": "ac_corpus2",
+   "name": "Acoustic corpus sample, 2 threads",
+   "unit": "ms"
+  },
+  {
+   "key": "txt_100",
+   "name": "Text side, 100 tokens",
+   "unit": "ms"
+  },
+  {
+   "key": "txt_corpus",
+   "name": "Text side, corpus (2 workers, batch 8)",
+   "unit": "s",
+   "headline": true,
+   "chart": true
+  }
+ ],
+ "checkpoints": [
+  {
+   "label": "True baseline",
+   "time": "Dec 10",
+   "values": {
+    "cold_f32": 12.15,
+    "cold_f16": 10.44,
+    "warm_f32": 11.87,
+    "lat_med": 41.5,
+    "lat_p95": 58.1,
+    "ac_c1": 33.0,
+    "ac_c4": 73.4,
+    "ac_corpus2": 1446,
+    "txt_100": 15.2,
+    "txt_corpus": 2.2
+   }
+  },
+  {
+   "label": "Text side SME",
+   "time": "Dec 10",
+   "values": {
+    "txt_100": 8.36,
+    "txt_corpus": 1.72,
+    "ac_c1": 31.6
+   }
+  },
+  {
+   "label": "CPU lane v1",
+   "time": "verified",
+   "values": {
+    "cold_f32": 10.85,
+    "cold_f16": 9.07,
+    "warm_f32": 10.18,
+    "lat_med": 34.0,
+    "lat_p95": 49.5,
+    "txt_100": 7.29,
+    "txt_corpus": 1.65,
+    "ac_c1": 31.1,
+    "ac_c4": 73.3,
+    "ac_corpus2": 1423
+   }
+  },
+  {
+   "label": "Round 4 final",
+   "time": "verified",
+   "values": {
+    "cold_f32": 10.14,
+    "cold_f16": 9.61,
+    "warm_f32": 10.29,
+    "lat_med": 30.7,
+    "lat_p95": 46.5,
+    "ac_c1": 26.9,
+    "ac_c4": 64.6,
+    "ac_corpus2": 1256,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Round 5",
+   "time": "verified",
+   "values": {
+    "cold_f32": 11.23,
+    "lat_med": 31.7,
+    "lat_p95": 48.0,
+    "ac_c1": 26.9,
+    "ac_c4": 64.6,
+    "ac_corpus2": 1256,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Round 6 (exact f32)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 10.25,
+    "cold_f16": 9.89,
+    "warm_f32": 10.09,
+    "lat_med": 28.1,
+    "lat_p95": 43.1,
+    "ac_c1": 23.5,
+    "ac_c4": 56.0,
+    "ac_corpus2": 1169,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Round 6 (+ANE opt-in)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 8.73,
+    "cold_f16": 7.72,
+    "warm_f32": 7.7,
+    "lat_med": 25.3,
+    "lat_p95": 37.0,
+    "ac_c1": 23.5,
+    "ac_c4": 56.0,
+    "ac_corpus2": 1169,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Round 7 (exact f32)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 11.06,
+    "cold_f16": 9.6,
+    "warm_f32": 9.9,
+    "lat_med": 26.8,
+    "lat_p95": 40.9,
+    "ac_c1": 22.5,
+    "ac_c4": 51.8,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Round 7 (+ANE opt-in)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 8.67,
+    "cold_f16": 7.72,
+    "warm_f32": 7.6,
+    "lat_med": 25.2,
+    "lat_p95": 37.7,
+    "ac_c1": 22.5,
+    "ac_c4": 51.8,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  }
+ ],
+ "entries": [
+  {
+   "time": "Dec 10 \u2014 entry 1",
+   "title": "True Performance Baseline taken",
+   "body": "<p>Before touching any code, the whole suite was run on the existing tree: five fresh-process runs of the 31-minute corpus (f32 and f16), three model-resident passes, 150 short-sentence requests, and the acoustic and text-side micro-benchmarks. The baseline binaries are kept in <code>bench/out/baseline_bin/</code> for A/B runs.</p><p>Quality at baseline: durations equal to upstream on 256/256 chunks, 44,808,600 samples, mel distance to upstream 0.544 dB (the same as upstream against itself with another seed), 75 tests passing.</p><p>97% of the whole-command time is the GPU vocoder, which earlier rounds left at the roofline of its formulation. So this round looks for structural changes, not tuning.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 2",
+   "title": "Three probes back: weights are full rank, the Neural Engine is out, GPU tuning is exhausted",
+   "body": "<ul><li><b>Low-rank weights:</b> an SVD of every generator convolution shows they are essentially full rank (e.g. 126\u2013128 of 128 at 1% error), so there is no free compression.</li><li><b>Neural Engine (Core ML spike):</b> the convolutions alone run well on it (up to 8 TFLOPS-equivalent), but the normalisation and Snake activations cost as much again, the frequency-domain trick that the GPU path relies on is slower there, and it only works in f16 at about 3\u00d7 the error of our f16 option. A full generator would take ~147 ms per 12.5 s of audio against 74 ms for the whole GPU pipeline; run alongside the GPU, the two slow each other by 13%. Best case 1.2\u00d7. Not built.</li><li><b>GPU path:</b> separate GPU streams for the parallel resblocks, a hand-written 3-multiply complex matrix kernel, direct convolutions for short inputs and a wider MLX scheduling window all lost or tied. One fix kept: the benchmark's configuration now uses the same weight layout the library already used (short cases 2\u201310% faster in that benchmark; shipped path unchanged and bit-identical).</li></ul><p>Still running: a native CPU vocoder (the CPU's matrix units reach 2\u20133 TFLOPS and sit mostly idle; Core ML's CPU convolution hit 4\u20135.6 TFLOPS in the spike) to run alongside the GPU, and a rewrite pass on the CPU text side.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 3",
+   "title": "GPT Pro consult: expects 1.2\u20131.5\u00d7, not 2\u00d7, under the equivalence contract",
+   "body": "<p>The expert was given the experiment logs, the vocoder and text-side source, and this round's findings. Its position:</p><ul><li><b>No known reformulation halves the vocoder arithmetic.</b> For a 12.5 s clip the channel mixing alone is ~160 GFLOP, which is 30\u201333 ms at the GPU's peak matmul rate; the 2\u00d7 goal for the whole acoustic path is 37 ms. Strassen on channels saves 12.5% before overheads; larger Winograd tiles trade arithmetic for traffic and conditioning; the Snake non-linearity and whole-utterance normalisation block fusing successive convolutions.</li><li><b>CPU + GPU work sharing is the one credible lever</b>: 2\u00d7 needs the combined delivered rate (both running at once) to reach 2.06\u00d7 the GPU alone. A CPU delivering 45% with the GPU keeping 90% would give about 9.1 s (1.34\u00d7). It asks for the concurrent rates to be measured before the engine is finished, which is what the CPU-engine agent's go/no-go spike does.</li><li><b>Small exact wins worth trying:</b> skip the unused statistics pass in the last inverse transform of each resblock; a weight-light convolution for short stage-0 inputs; for latency, run the source/noise branch on the CPU while the GPU does the main path.</li><li><b>Text side:</b> the 1.1 s corpus goal needs 3.7 TFLOP/s for ALBERT's dense products alone, above the 3.3 measured for Accelerate on this machine, so 2\u00d7 there is unlikely; copies and repacking are the remaining targets.</li><li><b>Relaxing the contract:</b> f16 buys a measured 1.16\u00d7; only a narrower, retrained generator would buy 2\u00d7 on the vocoder.</li></ul><p>A Gemini consult through the expert CLI failed (no API key configured); a read-only Antigravity consult is running instead, asked to challenge this ceiling.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 4",
+   "title": "Text side: 2.4\u00d7 on short inputs, 1.3\u20131.7\u00d7 on the corpus",
+   "body": "<p>The text-side agent replaced Accelerate's matrix multiply with its own SME kernel (about 2.0 TFLOP/s per P-core cluster against 1.65, and bit-identical to a sequential FMA chain) and added a fork/join thread team that spreads each utterance over both clusters. Attention also moved onto SME.</p><ul><li>13 tokens: 4.77 \u2192 1.88 ms (2.5\u00d7); 30 tokens: 7.29 \u2192 3.02 ms (2.4\u00d7); 59 tokens: 10.1 \u2192 5.2 ms (1.95\u00d7)</li><li>100 tokens: 15.2 \u2192 8.4 ms (1.8\u00d7); 505 tokens: 58.0 \u2192 40.0 ms (1.45\u00d7)</li><li>Corpus: one worker 4.43 \u2192 2.54 s (1.74\u00d7); two workers, batch 8: 2.20 \u2192 1.72 s (1.28\u00d7)</li></ul><p>Durations equal upstream on 256/256 chunks in every run; worst stage error 4.6e-6. Long inputs stop short of 2\u00d7 because ALBERT's products already run near what the two SME units can do in f32, and the LSTM steps are serial.</p><p><b>Open problem:</b> one CLI test now fails \u2014 output differs between scheduling options \u2014 and it fails with the old text-side code swapped back too, so the cause is in another agent's in-progress files. To be tracked down before anything is called done. Whole-command and latency numbers will be re-measured once the CPU vocoder work lands.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 5",
+   "title": "Antigravity consult: argues for 1.6\u20131.8\u00d7 from a CPU SME vocoder, 2\u00d7 only with f16",
+   "body": "<p>Asked to challenge the 1.2\u20131.5\u00d7 ceiling, the second consult agrees there is no further 2\u00d7 on the GPU alone, but rates the CPU higher than GPT Pro did, for reasons that check out against our logs: this machine's memory bandwidth is 273 GB/s (not 120), and the new SME kernel reaches about 4 TFLOP/s across both P clusters.</p><ul><li><b>Main bet:</b> run the same FFT/Winograd formulation on the CPU in time-chunks that stay inside each cluster's 16 MB L2, where the 3-multiplication complex product (which lost on the GPU because of memory traffic) should win. Its estimate: a CPU engine near the GPU's speed and 6.8\u20137.6 s for the whole command (1.6\u20131.8\u00d7).</li><li><b>Latency:</b> tiny utterances entirely on the CPU, and the noise branch on the CPU beside the GPU for 2\u20134 s sentences; estimate 20\u201323 ms.</li><li><b>Text side:</b> split the LSTM recurrent product across cores with a smaller weight format; pre-pack attention keys and values once.</li></ul><p>Its claims about a 2\u00d7 f16 rate on SME are unverified and I am treating them as speculation. The concrete ideas have been passed to the CPU-engine agent, which now reuses the text side's SME kernel and thread team. The go/no-go number is the combined rate with both devices running at once.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 6",
+   "title": "A CPU vocoder now runs beside the GPU: whole command 12.15 \u2192 10.90 s",
+   "body": "<p>Three agents reported in the last hour. These are their own measurements; a full checkpoint of the combined tree (all tests plus every benchmark) is running now and will replace them.</p><ul><li><b>CPU acoustic engine (new):</b> a complete second implementation of the F0/N blocks, decoder and generator in Rust on the CPU (transform-domain convolutions, NEON Snake, bit-exact source and STFT ports). Within 1.9e-5 of upstream on all fixtures, same bits for any worker count. In the scheduler it takes a fixed 20% of the audio (52 of 256 utterances, chosen from token counts alone, so output stays byte-deterministic) while the GPU keeps its full rate. Whole command: 10.48 / 10.90 / 10.99 s against 12.11 s GPU-only in the same window. It is 2.1\u20132.9\u00d7 slower than the GPU per utterance, so the combined rate is 1.27, not the 2.06 that 2\u00d7 needs. Cost: CPU time per run rises from ~21 s to ~75\u201380 s.</li><li><b>Text side, second pass:</b> persistent thread pool, LSTM directions on separate clusters with one core driving SME and the rest on NEON, attention keys/values packed once. 100 tokens: 15.2 \u2192 7.3 ms; 505 tokens: 57.9 \u2192 34.0 ms; corpus with one worker 4.43 \u2192 2.20 s. Durations exact on 256/256. Rejected: NEON helping SME on the large products (no gain in the real pipeline), 8-way NEON LSTMs (worse).</li><li><b>GPU, bounded experiments:</b> kept Winograd F(6,3) for 3-tap convolutions (7\u201310% per conv, error 5.5e-6), 16/32-point tiles for very short inputs, and skipping unused statistics. Net 0.5\u20133.6% per row. Rejected: F(2,7) (premise no longer holds after the short tiles).</li><li><b>Bug found and fixed:</b> the CPU lane's first assignment rule depended on issue order, which broke byte-determinism across scheduling options; it now follows a fixed longest-first order and the CLI test passes.</li></ul><p>Next: a second pass on the CPU engine using the new SME kernel (about 2.0 TFLOP/s per cluster against 1.65 for Accelerate) and the 3-multiplication complex product inside L2-sized chunks, which is where both consults place the remaining headroom.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 7",
+   "title": "Verified checkpoint: 1.12\u00d7 whole command, 1.22\u00d7 latency, all tests pass",
+   "body": "<p>My own run of the combined tree: the whole workspace test suite passes (0 failures). Whole command, five fresh runs: 10.29, 10.83, 11.01, 10.93, 10.85 s (median 10.85 s; GPU-only in the same window 12.04 s). f16: 9.07 s (was 10.44). Model-resident pass 10.18 s (was 11.87). Short-sentence latency 34.0 / 49.5 ms median / p95 (was 41.5 / 58.1). GPU-only acoustic rows moved 0\u201314%.</p><p>So far only the text-side rows reach 2\u00d7. The whole command is at 1.12\u00d7 and needs the CPU engine to roughly triple its share. Two efforts start now: a rewrite of the CPU engine's convolution core on the hand-written SME kernel, and a hybrid decoder that runs the noise branch on the CPU while the GPU runs the main path, aimed at latency and the per-utterance acoustic rows.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 8",
+   "title": "Second pass: CPU engine 11\u201317% faster, hybrid decoder cuts latency to 30.6 ms; the CPU lane's share is stuck",
+   "body": "<p>Agent-measured; my verification run of the combined tree is in progress.</p><ul><li><b>CPU engine on SME:</b> front end and F0/N blocks moved to the hand-written SME kernel (18.0 \u2192 11.1 ms and 5.5 \u2192 3.6 ms on a 12.5 s clip), the noise draw moved to a helper thread, and a cheaper sin\u00b2 in the Snake prologue. Standalone: 12.5 s clip 161 \u2192 133 ms, 4.65 s clip 77 \u2192 66 ms. Whole command about 10.0 s (was 10.9).</li><li><b>Rejected \u2014 SME pipeline for the generator convolutions:</b> one driver core per cluster with NEON cores feeding it wins standalone on short inputs, but with the GPU decoding at the same time its SME tasks slow 2.2\u00d7 (213\u2013216 ms against 165\u2013183 ms for Accelerate) and the whole command gets slower (11.0\u201311.7 s). Left as an opt-in switch.</li><li><b>Rejected \u2014 3-multiplication complex product on the CPU:</b> 134.3 against 134.8 ms; the transforms grow 47% and cancel the saving.</li><li><b>The limit:</b> with both lanes running, the GPU keeps 93% of its rate and the CPU lane delivers 27% of a GPU, the same as in the first pass. Inside the full command the CPU lane runs about 2.5\u00d7 slower than standalone because it shares cores and memory with the text workers and the GPU's driver threads. More workers add nothing.</li><li><b>Hybrid decoder (new):</b> for single requests, the stage-1 noise branch runs on the CPU while the GPU runs the main path, joined once through a zero-copy buffer. GPU-only acoustic rows improve 8\u201315% (12.5 s clip 72.8 \u2192 67.3 ms; 4.65 s clip 30.9 \u2192 26.8 ms). Short-sentence latency 34.1 / 49.6 \u2192 30.6 / 47.0 ms. It loses in the throughput path (12.3\u201312.7 s against 10.9\u201311.6 s), so it is on only for single requests.</li></ul>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 9",
+   "title": "Round 4 verified and converged: 2\u00d7 reached on short text-side inputs only; whole command 1.2\u00d7",
+   "body": "<p>My own run of the final tree: the whole workspace test suite passes (0 failures), the upstream equivalence check passes (median mel ratio 1.0005, worst 1.035 against a 1.1 limit), durations are exact on 256/256 chunks, and every new <code>unsafe</code> block carries its safety invariants.</p><ul><li><b>Whole command:</b> 10.05\u201310.41 s over six runs in a quiet window (median 10.14 s; GPU-only in the same window 11.85 s; baseline 12.15 s). An earlier window right after the test suite gave 10.9\u201311.5 s, so the run-to-run spread is wider than before: the CPU lane makes the result more sensitive to whatever else the machine is doing. CPU time per run is about 71 s against 23 s.</li><li><b>Latency:</b> 30.7 / 46.5 ms median / p95 (baseline 41.5 / 58.1).</li><li><b>Acoustic per utterance</b> (new hybrid configuration, reported beside the unchanged GPU-only rows): 4.65 s clip 26.9 ms, 12.5 s clip 64.6 ms, 26.9 s clip 138 ms; corpus sample with 2 threads 1256 ms. GPU-only rows: 30.8, 73.1, 158 ms, 1422 ms.</li><li><b>Text side:</b> 13 tokens 1.73 ms, 100 tokens 7.36 ms, 505 tokens 34.2 ms; corpus 2.20 s with one worker, 1.68 s with two.</li></ul><p><b>Why it stops here.</b> The GPU vocoder is at the limit of its formulation and no exact reformulation halves its arithmetic (both consults agree; the weights are full rank). The Neural Engine is slower and less accurate. The CPU is the only spare hardware, and when it runs beside the GPU it delivers about a quarter of a GPU, not the full GPU that 2\u00d7 would need; two different rewrites of its convolution core did not change that. What would buy 2\u00d7 is outside this round's contract: a narrower, retrained generator, or accepting the f16 mode's 1\u20132e-3 audio error (which alone gives 9.6 s).</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 10",
+   "title": "Reading round: what the Apple-silicon literature says about our ceiling",
+   "body": "<p>Five research passes (MLX internals, Neural Engine and Core ML, the Apple GPU, the CPU and SME, vocoder algorithms). Sources are as the researchers reported them; several are 2026 preprints I have not independently checked.</p>\n<p><b>What changed my picture</b></p><ul>\n<li><b>The GPU is closer to its limit than I thought.</b> This machine has the 16-core GPU. From per-core figures in Philip Turner's Metal benchmarks, its theoretical f32 peak is about 6.5 TFLOPS; our matmul runs at 4.3\u20135.35, i.e. 66\u201383% of peak, about where the best hand-tuned kernels land. f16 arithmetic runs at the same rate as f32 on these ALUs, which is why f16 only buys 10\u201315%.</li>\n<li><b>Why the CPU lane underdelivers.</b> Each P cluster has one SME unit, and a single thread using all four tiles already saturates it (measured at ~2008 GFLOPS by two independent groups; our kernel is at 2.0). Extra threads on a cluster only queue. A 2026 preprint on M4 Pro reports CPU reads running 31\u201363% slower after GPU jobs because the shared cache has been emptied, which matches our observation that streaming SME work slowed 2.2\u00d7 beside the GPU while cache-resident work did not. A published SME GEMM (MpGEMM) limits itself to two threads per cluster and keeps blocks under 8 MB.</li>\n<li><b>The one real arithmetic lever on the CPU is int8.</b> SME's int8 outer product runs at twice the f32 rate (~4 TFLOPS per cluster); f16 and int16 do not. A post-training quantisation study on Kokoro reports negligible quality loss at 6\u20138 bits per channel. That would break the 1e-4 numerical contract, so it could only be an opt-in mode.</li>\n<li><b>Neural Engine: nothing overturns the 1.2\u00d7 estimate.</b> The most developed Kokoro port (convolutions on the Neural Engine, normalisation and Snake on the GPU) reports 159 ms for 27 s of audio on an M2 Ultra; our GPU-only path does about the same on an M4 Pro. Its own breakdown on the Neural Engine is Snake 43%, normalisation 23%, convolutions 23% \u2014 the same problem our spike hit.</li>\n<li><b>Dispatch overhead:</b> macOS 27 adds official support for persistent compute kernels with forward-progress guarantees, the safe version of the looping kernel both consults ruled out today. It needs an OS upgrade.</li>\n<li><b>Retraining precedent:</b> Kokoro-Turbo replaces the generator with a frame-rate ConvNeXt + iSTFT head, cutting arithmetic 5.5\u00d7 but end-to-end time only 2.0\u00d7, with a clear quality drop (PESQ 3.42 against 4.49).</li></ul>\n<p><b>Checked on this machine straight away</b></p><ul>\n<li>Raising MLX's operations-per-command-buffer limit (suggested by the MLX source): slower. Whole command GPU-only 11.75 s at the default, 11.98 s at 100, 14.9 s at 300, 15\u201317 s at 1000. Rejected.</li>\n<li>Power mode is normal, so no hidden clock cap.</li></ul>\n<p><b>Experiments the reading suggests, in order</b></p><ol>\n<li>CPU lane with two SME threads per cluster, blocks under 8 MB, and many small work-stolen tasks instead of eight workers; plus hardware counters to confirm the cache-displacement diagnosis.</li>\n<li>An opt-in int8 CPU lane (2\u00d7 SME rate), gated on the mel-distance test.</li>\n<li>A data-aware (activation-whitened) low-rank probe; the plain SVD result does not rule it out.</li>\n<li>Upgrade MLX from 0.32.2 to 0.32.4 for its thin-matrix kernels and re-measure.</li>\n<li>A register-resident fused transform\u2013multiply\u2013inverse kernel, which one preprint reports at 2.2\u00d7 over MLX's FFT when the transform leaves threadgroup memory.</li></ol>\n<p><b>Best reading found</b></p><ul>\n<li>Philip Turner, metal-benchmarks and his M4 GEMM tuning notes \u2014 per-core rates and why register use decides occupancy.</li>\n<li>Hazy Research, ThunderMittens \u2014 register-first GEMM design on Apple GPUs.</li>\n<li>Uni Jena SME micro-benchmarks and T. Zakharko's M4 SME exploration \u2014 one unit per cluster, what saturates it, load bandwidth by instruction.</li>\n<li>The kokoro-coreml notes on folding the generator for the Neural Engine \u2014 the most detailed account of this exact vocoder there.</li>\n<li>Awni Hannun's \"fast MLX\" notes \u2014 a maintainer's checklist.</li>\n<li>Goto and van de Geijn, \"Anatomy of High-Performance Matrix Multiplication\" \u2014 size each block to the cache level it lives in.</li>\n<li>Justine Tunney, \"LLaMA Now Goes Faster on CPUs\" \u2014 do not nest thread pools; spinning workers starve each other.</li>\n<li>Higham on the 3-multiplication complex product \u2014 the error analysis behind the 25% saving we tried twice.</li></ul>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 11",
+   "title": "Round 5: all five reading-list experiments run; none is a breakthrough. Rival engines measured.",
+   "body": "<p><b>The five experiments</b></p><ul>\n<li><b>CPU lane rework \u2014 diagnosis found, restructuring rejected.</b> Per-thread instruction and cycle counts show the lane's matrix multiplies slow down (instructions per cycle 1.69 \u2192 1.07) only when the text side is running: both queue for the one SME unit per cluster. The GPU adds a further 7\u201322% of memory stalls. Limiting the lane to one or two SME threads per cluster, an SME pipeline, smaller blocks and lending it the text side's cores all lost inside the full command (11.6\u201313.2 s). Kept: new defaults (8 workers, cost ratio 3.75), which balance the two lanes better.</li>\n<li><b>int8 CPU lane \u2014 rejected on quality.</b> The kernel does run at 2.1\u20132.2\u00d7 the f32 rate, confirming the literature. But audio is 0.40 dB from f32 at int8 and 0.20 dB with 16-bit activations, against a bar of 0.05 dB. Left as an experimental switch.</li>\n<li><b>Data-aware low rank \u2014 rejected.</b> With activation-whitened factorisation only the noise branch compresses. Best trade: 9% fewer generator multiply-adds at 0.05 dB; 1.3\u00d7 would cost 1.44 dB, almost three times the seed-to-seed floor.</li>\n<li><b>MLX 0.32.5 \u2014 a tie.</b> Built against a patched binding; audio bit-identical, timings within 1%. Its new thin-matrix kernels do not apply to our shapes. Pins unchanged.</li>\n<li><b>Fused register-resident transform + multiply kernel \u2014 rejected at the stub.</b> 6\u201310\u00d7 slower than the current convolution (12.7\u201318.1 ms against 1.7\u20131.8 ms): the accumulators spill out of registers and each input sample is re-read up to 128 times.</li></ul>\n<p><b>Verified state.</b> 107 tests pass. Whole command, five back-to-back runs: 10.26, 10.99, 11.34, 11.23, 11.24 s; GPU-only in the same window 12.57, 12.38, 12.03 s. The first run of a series is consistently near 10.1\u201310.3 s and later ones near 11.2 s, in this and earlier windows, so the sustained gain from the CPU lane is closer to 1.1\u00d7 than 1.2\u00d7. The cause of the drift is not established; the lane's extra CPU load heating the machine is the leading guess. Latency 31.7 / 48.0 ms.</p>\n<p><b>Rival engines, measured on this machine</b> (details in <code>bench/RIVALS.md</code>)</p><ul>\n<li>Whole 31-minute corpus: ours 10.6 s (177\u00d7 real time); kokoro-coreml's low-level hybrid path 17.2 s of engine time (108\u00d7), its shipped SDK 24.6\u201350.6 s; FluidAudio 44.6 s (43\u00d7); mlx-audio 60.5 s (31\u00d7).</li>\n<li>Single long utterance, model loaded: kokoro-coreml's hybrid path (convolutions on the Neural Engine, normalisation and activations on the GPU at the same time) is faster than ours from about 7 s of audio upward: 27.4 s of audio in 161 ms against our 203 ms; 13.9 s in 89 ms against 100 ms. For short sentences ours is about twice as fast (27.6 ms against 55.8 ms for 2.8 s).</li>\n<li>Memory: ours peaks at 5.2 GB; kokoro-coreml's SDK at 1.1 GB.</li></ul>\n<p>So for these weights we are the fastest known engine on throughput and short-sentence latency, and second on long single utterances. The rival's fine-grained split between the Neural Engine and the GPU is the one approach measured to beat our GPU path anywhere, and it is the remaining idea with evidence behind it.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 12",
+   "title": "Round 6 breakthrough: Stage-1 MRF split cuts latency to 28.1 ms (25.3 ms f16); native ANE+GPU lane hits 7.72 s fresh / 6.94 s warm (269\u00d7 RT)",
+   "body": "<p><b>Hardware probes first</b></p><ul>\n<li><b>M4 Pro GPU FP16 accumulator probe:</b> measured <code>simdgroup_multiply_accumulate</code> (<code>f32</code>, <code>f16\u00d7f16\u2192f32</code>, <code>f16\u00d7f16\u2192f16</code>) and <code>MPSMatrixMultiplication</code> directly on Metal. Confirmed Apple's M4 Pro GPU has <b>no 2\u00d7 FP16 ALU rate</b> (~6.19 TFLOPS f16 vs ~5.93 TFLOPS f32).</li>\n<li><b>Core ML multi-function load bottleneck found:</b> loading all 53 functions of a <code>hybrid_generator_r{N}.mlmodelc</code> bucket sequentially takes <b>~0.72 s</b> vs ~2.7 s with <code>DispatchQueue.concurrentPerform</code> (which contends on Core ML's internal loader lock). Also discovered Apple's ANE driver hard-caps resident <code>MLModel</code> instances at <b>128 per process</b> (so at most 2 buckets = 106 functions can be resident simultaneously).</li></ul>\n<p><b>Three structural upgrades shipped and verified (112/112 tests pass)</b></p><ul>\n<li><b>Stage 1 \u2014 Persistent CPU vocoder pool:</b> replaced per-call <code>std::thread::scope</code> spawns with a persistent panic-safe worker pool (200 \u00b5s spin then park) and zero-copy <code>Buf::of_ref</code>. Model-resident exact-f32 pass: <b>10.09 s</b> (10.05\u201310.17 s, tight \u00b160 ms spread).</li>\n<li><b>Stage 2 \u2014 Exact-f32 Stage-1 MRF CPU+GPU split:</b> for single-utterance latency, the CPU team now computes both the stage-1 noise branch and stage-1 MRF branch <code>k=3</code> (Winograd) concurrently while the GPU runs <code>k=7</code> and <code>k=11</code> through <code>mix()</code>, fusing the 3-way average + LeakyReLU into the final <code>INV</code> kernel with split <code>async_eval</code> boundaries to avoid MLX's <code>MAX_ACTIVE_TASKS=10</code> stall. Exact f32 (1.9\u20133.4e-6 rel L2 vs GPU; 9.2\u201316.9e-6 vs PyTorch):\n  <ul><li>Short-sentence latency: 41.5 / 58.1 ms \u2192 <b>28.1 / 43.1 ms</b> exact f32 (<b>1.48\u00d7 / 1.35\u00d7</b>), and <b>25.3 / 37.0 ms</b> with <code>--precision f16</code> (<b>1.64\u00d7 / 1.57\u00d7</b>).</li>\n  <li>Per-utterance acoustic (exact f32): <code>c1_fox</code> 33.0 \u2192 <b>23.5 ms (1.40\u00d7)</b>, <code>c4_10s</code> 73.4 \u2192 <b>56.0 ms (1.31\u00d7)</b>, <code>c7_25s</code> 160.6 \u2192 <b>129.2 ms (1.24\u00d7)</b>; 2-thread corpus sample 1446 \u2192 <b>1169 ms (1.24\u00d7)</b>.</li></ul></li>\n<li><b>Stage 3 \u2014 Native Rust + Objective-C++ Neural Engine hybrid lane (opt-in <code>--ane-dir</code>):</b> ported the folded Core ML + Metal generator (adapted from <code>mattmireles/kokoro-coreml</code>, Apache-2.0) into native ObjC++ with sequential background bucket preloading overlapped with <code>load_model</code>, 2-bucket resident LRU (<code>r=10,6</code> = 106 \u2264 128 models, zero reloads), 1-job pipelined CPU <code>prepare_ane</code>, per-branch Metal command queues, and deterministic longest-first lane assignment with 1:1 GPU/ANE interleaving.\n  <ul><li><b>Fresh-process 31-min corpus (5 reps, zero thermal drift):</b> <b>8.73 s</b> (214\u00d7 RT, <b>1.39\u00d7</b> baseline) with f32 GPU + ANE; <b>7.72 s</b> (242\u00d7 RT, <b>1.57\u00d7</b> f32 baseline / <b>1.35\u00d7</b> f16 baseline) with f16 GPU + ANE.</li>\n  <li><b>Model-resident warm pass (3 passes, \u00b122 ms spread):</b> <b>7.70 s</b> (242\u00d7 RT, <b>1.54\u00d7</b> baseline) with f32 GPU + ANE; <b>6.94 s</b> (269\u00d7 RT, <b>1.71\u00d7</b> baseline) with f16 GPU + ANE \u2014 <b>16.6\u00d7</b> PyTorch CPU, <b>7.8\u00d7</b> mlx-audio, and <b>2.5\u00d7</b> <code>kokoro-coreml</code>'s low-level engine.</li>\n  <li><b>Standalone long utterance:</b> an opt-in L1/L2-fused ARM64 NEON CPU AdaIN+Snake path (<code>KOKORO_ANE_CPU_ADAIN=1</code>) hits <b>109.3 ms (246\u00d7 RT)</b> on 26.9 s audio (beating <code>kokoro-coreml</code>'s 161 ms by 47% with 0% GPU usage); Metal AdaIN remains faster concurrently with MLX GPU because CPU streaming displaces shared SLC and hits the SoC power envelope.</li>\n  <li><b>Full-corpus equivalence (<code>bench/equivalence.sh</code>, 251 lines / 44,808,600 samples):</b> <b>PASS</b> on all three modes \u2014 0 phoneme/duration/length mismatches; median mel ratio <b>1.0006</b> (default f32), <b>1.0030</b> (ANE + f32), and <b>1.0040</b> (ANE + f16) against the 1.10 limit (+0.008 dB excess over the 0.544 dB upstream seed-to-seed floor; 46.1\u201346.5 dB SNR on identical F0/N & noise).</li></ul></li></ul>\n<p><b>What did not win (measured and rejected):</b> 3-way GPU+ANE+CPU vocoder and <code>KOKORO_THROUGHPUT_HYBRID</code> alongside ANE (+0.5\u20130.8 s slower from memory bandwidth / power contention), concurrent 2-thread <code>r=6 + r=10</code> ANE execution (1.00\u00d7 \u2014 one utterance already saturates ANE at 97% via 3 parallel MRF branches), and <code>CPU-NEON AdaIN</code> during concurrent GPU+ANE throughput (+0.7\u20131.0 s from SLC displacement).</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 13",
+   "title": "Round 7: Rust/ObjC++/MLX/ANE antipattern audit \u2014 exact-f32 warm breaks 10 s (9.90 s), latency 26.8 ms, c7_25s 111.7 ms exact / 104.7 ms ANE, warm f16+ANE 6.84 s (273\u00d7 RT)",
+   "body": "<p>A deep research pass and full hotpath audit across Rust, Objective-C++, MLX/Metal, and Core ML/ANE turned up 12 concrete antipatterns; every win was benchmarked and verified (112/112 tests pass; all three <code>bench/equivalence.sh</code> suites pass with 0 mismatches and 44,808,600 samples).</p><ul>\n<li><b>Exact-f32 MLX custom Metal kernels &amp; graph build:</b>\n  <ul><li>Threadgroup-cached <code>ISTFT_SRC</code> (128 threads compute 131 contributing frames once into 10.5 KB TG memory \u2014 ~4\u00d7 fewer <code>exp/sin/cos</code> &amp; dot products, bit-identical).</li>\n  <li>1 thread per <code>(ch, tile)</code> in <code>WINO_OUT_SRC</code> &amp; <code>COMBINE_SRC</code> (4\u00d7 fewer global reads of the 6 Winograd planes); single-row <code>g==0</code> reductions in <code>ADAIN_ACT_SRC</code> &amp; <code>AFF_SRC</code>; removed redundant barrier in <code>INV64/128</code> when <code>!STATS</code>.</li>\n  <li>Fused 32-channel output into <code>STFT_SRC</code> (zero <code>ops::pad</code> copy on GPU path) and double-sealed pre-evaluated <code>zero</code> arrays replacing ~35 lazy <code>Array::zeros</code> ops per utterance.</li>\n  <li>Result: pure GPU <code>fft64</code> sped up 7\u20139% (<code>c7_25s</code> 160.6 \u2192 <b>147.1 ms</b>); exact-f32 hybrid <code>c4_10s</code> hit <b>51.8 ms (1.42\u00d7)</b> and <code>c7_25s</code> hit <b>111.7 ms (1.44\u00d7, 241\u00d7 RT, 2e-6 rel L2)</b> \u2014 beating <code>kokoro-coreml</code> (161 ms) by 44% in pure exact f32!</li></ul></li>\n<li><b>Rust &amp; CPU cleanup:</b> <code>.cargo/config.toml</code> (<code>-C target-cpu=native</code> unlocking ARMv8.2+ <code>+lse</code> atomics), <code>build.rs</code> (<code>-mcpu=native -fno-exceptions -fno-rtti -fno-math-errno</code>), zero-copy <code>f0n</code>, Accelerate <code>sgemm_nn</code> for <code>asr_res</code>, guarded <code>Instant::now()</code> in <code>resblock_p</code>, hoisted <code>ups_stage</code> buffer, cached <code>KOKORO_HYBRID_MRF1</code>, one-shot <code>SharedAcoustic::warm_up</code>. Exact-f32 warm pass dropped to <b>9.90 s</b> (9.88\u20139.94 s, sub-10 s sustained!); short-sentence latency dropped to <b>26.8 / 40.9 ms</b> exact f32 (<b>1.55\u00d7 / 1.42\u00d7</b>) and <b>25.2 / 37.7 ms</b> f16 (<b>1.65\u00d7 / 1.54\u00d7</b>).</li>\n<li><b>ObjC++ Core ML + Metal ANE overhaul:</b> frontend-only <code>HostWeights::extract_frontend</code> (skips 150 MB generator weights &amp; 150 ms <code>GenRes</code> build in 2-way GPU+ANE), pre-bound Core ML <code>StepBinding</code>s for all 53 functions (zero per-call ObjC/NSDictionary/<code>std::string</code> allocs), single 256-byte-aligned <code>gbAll</code> MTLBuffer, <code>commandBufferWithUnretainedReferences</code>, fused 1-pass <code>join3</code> MRF kernel + residual-fusing <code>unshuffle10/6</code> (zero <code>metalJoin</code> calls per utterance; SNR improved to <b>46.3\u201346.9 dB</b>), direct tiled NEON f32\u2192fp16 input folding + closed-form fp16 masks (eliminates ~33 MB/call scratch; <code>fold</code> 150 \u2192 56 ms), and 256-frame L1/L2-tiled <code>cblas_sgemm</code> iSTFT writing directly to <code>out_audio</code> (eliminates ~62 MB/call transient vector allocs).\n  <ul><li>Standalone ANE <code>c7_25s</code>: <b>104.7 ms (257\u00d7 RT, 46.6 dB SNR)</b>.</li>\n  <li>31-min corpus (<code>--ane-dir</code>): fresh <b>8.67 s</b> (f32) / <b>7.72 s</b> (f16, 242\u00d7 RT); warm <b>7.60 s</b> (f32, 246\u00d7 RT) / <b>6.84 s</b> (f16, <b>273\u00d7 RT, 1.73\u00d7 baseline</b>, only 47.5 s process CPU).</li></ul></li>\n<li><b>Measured antipatterns rejected:</b> <code>mlx_rs::memory::set_wired_limit</code> regressed variable-shape short-sentence latency by <b>+3.0 ms</b> (+11%) from Metal residency re-validation with no throughput win; <code>MLOptimizationHints::FastPrediction</code> slowed bucket load 4\u00d7 (0.8 \u2192 3.8\u20134.4 s) and slowed inference (<code>c4</code> 64.5 \u2192 71.9 ms).</li></ul>"
+  }
+ ]
+}

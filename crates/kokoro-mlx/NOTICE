@@ -1,0 +1,10 @@
+kokoro-mlx
+Copyright 2026 the kokoro-rust-mlx authors
+
+src/torchpt.rs is adapted from src/torchpt.rs of kokoro-rust by Misha Denil
+(https://github.com/mdenil/kokoro-rust), licensed under the Apache License, Version 2.0, at commit
+f6f6dbc903fb46752ee661d0877d783a91209d38. Changes: tensors are produced directly as MLX arrays from
+the file bytes, and keys follow this crate's Weights naming. The file header states the origin.
+
+The model implemented here is Kokoro-82M (hexgrad/Kokoro-82M, Apache-2.0) / StyleTTS 2 (MIT) /
+iSTFTNet; its weights are not included and are read at runtime from the user's model directory.
