@@ -232,4 +232,70 @@ impl F0NPredictor {
         trace.stage("N_pred", &n, Layout::Same)?;
         Ok((f0, n))
     }
+
+    /// Variable-length batched F0/N prediction sharing ONE weight read across `xs.len()` utterances
+    /// (zero padding, exact per-utterance boundaries & InstanceNorm). Keeps FP32 arithmetic by default.
+    pub fn forward_shared_batch(&self, xs: &[Array], ss: &[Array], use_f16: bool) -> Result<Vec<(Array, Array)>> {
+        let b_n = xs.len();
+        if b_n == 0 {
+            return Ok(vec![]);
+        }
+        let Some(k) = self.adain.as_ref() else {
+            return xs.iter().zip(ss.iter()).map(|(x, s)| self.forward_shared(x, s)).collect();
+        };
+        let proj_vec = match &self.bank {
+            Some(b) => Some(b.project_batch(ss)?),
+            None => None,
+        };
+        let projs: Vec<Option<&Array>> = match &proj_vec {
+            Some(v) => v.iter().map(Some).collect(),
+            None => vec![None; b_n],
+        };
+        let mut fs: Vec<Array> = xs.to_vec();
+        for blk in &self.f0 {
+            fs = blk.forward_fast_bank_batch(k, &fs, ss, &projs, use_f16)?;
+        }
+        let mut ns: Vec<Array> = xs.to_vec();
+        for blk in &self.n {
+            ns = blk.forward_fast_bank_batch(k, &ns, ss, &projs, use_f16)?;
+        }
+        let mut out = Vec::with_capacity(b_n);
+        for (f, nn) in fs.into_iter().zip(ns.into_iter()) {
+            let t2 = f.shape()[1];
+            let f0 = self.f0_proj.forward(&f)?.reshape(&[1, t2])?;
+            let n = self.n_proj.forward(&nn)?.reshape(&[1, t2])?;
+            out.push((f0, n));
+        }
+        Ok(out)
+    }
+
+    /// Exact-FP32 `F0` ONLY batched prediction (`F0[0..2] + F0_proj`, 3 blocks — skips `N[0..2]`
+    /// when fused into ANE `ane_front_n`).
+    pub fn forward_f0_only_batch(&self, xs: &[Array], ss: &[Array]) -> Result<Vec<Array>> {
+        let b_n = xs.len();
+        if b_n == 0 {
+            return Ok(vec![]);
+        }
+        let Some(k) = self.adain.as_ref() else {
+            return xs.iter().zip(ss.iter()).map(|(x, s)| Ok(self.forward_shared(x, s)?.0)).collect();
+        };
+        let proj_vec = match &self.bank {
+            Some(b) => Some(b.project_batch(ss)?),
+            None => None,
+        };
+        let projs: Vec<Option<&Array>> = match &proj_vec {
+            Some(v) => v.iter().map(Some).collect(),
+            None => vec![None; b_n],
+        };
+        let mut fs: Vec<Array> = xs.to_vec();
+        for blk in &self.f0 {
+            fs = blk.forward_fast_bank_batch(k, &fs, ss, &projs, false)?;
+        }
+        let mut out = Vec::with_capacity(b_n);
+        for f in fs {
+            let t2 = f.shape()[1];
+            out.push(self.f0_proj.forward(&f)?.reshape(&[1, t2])?);
+        }
+        Ok(out)
+    }
 }

@@ -55,7 +55,7 @@ const FWD_SRC: &str = r#"
         if (u >= 0) {
             int t = D * u + r;
             if (t < T) {
-                v = x[t * C + ch];
+                v = float(x[t * C + ch]);
                 if (PRO) {
                     v = (v - mu) * sc + be;
                     float sn = metal::precise::sin(al * v);
@@ -114,8 +114,8 @@ const INV_SRC: &str = r#"
         int t = D * (q * M + i) + r;
         bool ok = t < T;
         if (ok) {
-            if (RES) { val += res[t * C + ch]; }
-            y[t * C + ch] = val;
+            if (RES) { val += float(res[t * C + ch]); }
+            y[t * C + ch] = AT(val);
         }
         os[i * 32 + c] = ok ? val : 0.0f;
     }
@@ -183,7 +183,7 @@ const FWD64_SRC: &str = r#"
         if (u >= 0) {
             int t = D * u + r;
             if (t < T) {
-                v = x[t * C + ch];
+                v = float(x[t * C + ch]);
                 if (PRO) {
                     v = (v - mu) * sc + be;
                     float sn = metal::precise::sin(al * v);
@@ -282,13 +282,13 @@ const INV64_SRC: &str = r#"
         bool ok = i < M && t < T;
         float val = z[e].r * (1.0f / 64.0f) + bv;
         if (ok) {
-            if (RES) { val += res[t * C + ch]; }
+            if (RES) { val += float(res[t * C + ch]); }
             if (AVG) {
                 // MRF: ((r0 + r1) + r2) / 3, then optionally the consumer's LeakyReLU
-                val = ((acc0[t * C + ch] + acc1[t * C + ch]) + val) / 3.0f;
+                val = ((float(acc0[t * C + ch]) + float(acc1[t * C + ch])) + val) / 3.0f;
                 if (LKS > 0) { val = metal::max(val, val * (float(LKS) / 1000.0f)); }
             }
-            y[t * C + ch] = val;
+            y[t * C + ch] = AT(val);
             sm += val; cnt += 1;
         }
         vals[e] = ok ? val : 0.0f;
@@ -349,7 +349,7 @@ const FWD128_SRC: &str = r#"
             if (u >= 0) {
                 int t = D * u + r;
                 if (t < T) {
-                    v = x[t * C + ch];
+                    v = float(x[t * C + ch]);
                     if (PRO) {
                         v = (v - mu) * sc + be;
                         float sn = metal::precise::sin(al * v);
@@ -454,12 +454,12 @@ const INV128_SRC: &str = r#"
             bool ok = i < M && t < T;
             float val = (h == 0 ? z[e].r : z[e].i) * (1.0f / 64.0f) + bv;
             if (ok) {
-                if (RES) { val += res[t * C + ch]; }
+                if (RES) { val += float(res[t * C + ch]); }
                 if (AVG) {
-                    val = ((acc0[t * C + ch] + acc1[t * C + ch]) + val) / 3.0f;
+                    val = ((float(acc0[t * C + ch]) + float(acc1[t * C + ch])) + val) / 3.0f;
                     if (LKS > 0) { val = metal::max(val, val * (float(LKS) / 1000.0f)); }
                 }
-                y[t * C + ch] = val;
+                y[t * C + ch] = AT(val);
                 sm += val; cnt += 1;
             }
             vals[2 * e + h] = ok ? val : 0.0f;
@@ -524,11 +524,11 @@ const UPS_SRC: &str = r#"
             float acc = 0.0f;
             for (int q = 0; q < MU; ++q) {
                 int ti = blk - q;
-                float v = (ti >= 0 && ti < T_in) ? ym[((ti * MU + q) * ST + p) * C + ch] : 0.0f;
+                float v = (ti >= 0 && ti < T_in) ? float(ym[((ti * MU + q) * ST + p) * C + ch]) : 0.0f;
                 acc = q == 0 ? v : acc + v;
             }
-            val = (acc + b) + xs[tau * C + ch];
-            out[tau * C + ch] = val;
+            val = (acc + b) + float(xs[tau * C + ch]);
+            out[tau * C + ch] = OT(val);
             sm += val; cnt += 1;
         }
         vals[e] = val;
@@ -568,11 +568,11 @@ const PART_SRC: &str = r#"
     if (ch >= C || s >= S) { return; }
     int t0 = s * R; int t1 = min(t0 + R, T);
     float sm = 0.0f;
-    for (int t = t0; t < t1; ++t) { sm += x[t * C + ch]; }
+    for (int t = t0; t < t1; ++t) { sm += float(x[t * C + ch]); }
     float cnt = float(t1 - t0);
     float mean = sm / cnt;
     float m2 = 0.0f;
-    for (int t = t0; t < t1; ++t) { float dv = x[t * C + ch] - mean; m2 = metal::fma(dv, dv, m2); }
+    for (int t = t0; t < t1; ++t) { float dv = float(x[t * C + ch]) - mean; m2 = metal::fma(dv, dv, m2); }
     part[(s * 3) * C + ch] = mean;
     part[(s * 3 + 1) * C + ch] = m2;
     part[(s * 3 + 2) * C + ch] = cnt;
@@ -651,7 +651,7 @@ const WFWD_SRC: &str = r#"
         if (u >= 0) {
             int t = D * u + r;
             if (t < T) {
-                v = x[t * C + ch];
+                v = float(x[t * C + ch]);
                 if (PRO) {
                     v = (v - mu) * sc + be;
                     float sn = metal::precise::sin(al * v);
@@ -705,12 +705,12 @@ const WINV_SRC: &str = r#"
             int t = D * (4 * j + i) + r;
             if (t < T) {
                 float val = o[i] + bv;
-                if (RES) { val += res[t * C + ch]; }
+                if (RES) { val += float(res[t * C + ch]); }
                 if (AVG) {
-                    val = ((acc0[t * C + ch] + acc1[t * C + ch]) + val) / 3.0f;
+                    val = ((float(acc0[t * C + ch]) + float(acc1[t * C + ch])) + val) / 3.0f;
                     if (LKS > 0) { val = metal::max(val, val * (float(LKS) / 1000.0f)); }
                 }
-                y[t * C + ch] = val;
+                y[t * C + ch] = AT(val);
                 vals[i] = val; sm += val; cnt += 1;
             }
         }
@@ -762,7 +762,7 @@ const WFWD6_SRC: &str = r#"
         if (u >= 0) {
             int t = D * u + r;
             if (t < T) {
-                v = x[t * C + ch];
+                v = float(x[t * C + ch]);
                 if (PRO) {
                     v = (v - mu) * sc + be;
                     float sn = metal::precise::sin(al * v);
@@ -822,12 +822,12 @@ const WINV6_SRC: &str = r#"
             int t = D * (6 * j + i) + r;
             if (t < T) {
                 float val = o[i] + bv;
-                if (RES) { val += res[t * C + ch]; }
+                if (RES) { val += float(res[t * C + ch]); }
                 if (AVG) {
-                    val = ((acc0[t * C + ch] + acc1[t * C + ch]) + val) / 3.0f;
+                    val = ((float(acc0[t * C + ch]) + float(acc1[t * C + ch])) + val) / 3.0f;
                     if (LKS > 0) { val = metal::max(val, val * (float(LKS) / 1000.0f)); }
                 }
-                y[t * C + ch] = val;
+                y[t * C + ch] = AT(val);
                 vals[i] = val; sm += val; cnt += 1;
             }
         }
@@ -901,7 +901,7 @@ const FWDS_SRC: &str = r#"
             if (u >= 0) {
                 int t = D * u + r;
                 if (t < T) {
-                    v = x[t * C + ch];
+                    v = float(x[t * C + ch]);
                     if (PRO) {
                         v = (v - mu) * sc + be;
                         float sn = metal::precise::sin(al * v);
@@ -973,12 +973,12 @@ const INVS_SRC: &str = r#"
             float val = ((i & 1) ? z[i >> 1].i : z[i >> 1].r) * (1.0f / float(H)) + bv;
             vals[i] = 0.0f;
             if (t < T) {
-                if (RES) { val += res[t * C + ch]; }
+                if (RES) { val += float(res[t * C + ch]); }
                 if (AVG) {
-                    val = ((acc0[t * C + ch] + acc1[t * C + ch]) + val) / 3.0f;
+                    val = ((float(acc0[t * C + ch]) + float(acc1[t * C + ch])) + val) / 3.0f;
                     if (LKS > 0) { val = metal::max(val, val * (float(LKS) / 1000.0f)); }
                 }
-                y[t * C + ch] = val;
+                y[t * C + ch] = AT(val);
                 vals[i] = val; sm += val; cnt += 1;
             }
         }
@@ -1038,8 +1038,9 @@ pub struct FftKernels {
     invs: MetalKernel,
     wfwd6: MetalKernel,
     winv6: MetalKernel,
-    /// Pre-evaluated 1-element f32 zero used as dummy input for optional kernel args.
+    /// Pre-evaluated 1-element f32 / f16 zeros used as dummy inputs for optional kernel args.
     zero: Array,
+    zero_f16: Array,
 }
 
 impl FftKernels {
@@ -1047,6 +1048,9 @@ impl FftKernels {
         let zero = Array::zeros::<f32>(&[1])?;
         zero.eval()?;
         zero.eval()?;
+        let zero_f16 = zero.as_dtype(Dtype::Float16)?;
+        zero_f16.eval()?;
+        zero_f16.eval()?;
         Ok(Self {
             fwd: MetalKernel::new("kokoro_fftconv_fwd", &["x", "aff", "tw", "ip"], &["z"], FWD_SRC, opts())?,
             inv: MetalKernel::new("kokoro_fftconv_inv", &["yf", "bias", "res", "tw", "ip"], &["y", "part"], INV_SRC, opts())?,
@@ -1064,22 +1068,41 @@ impl FftKernels {
             wfwd6: MetalKernel::new("kokoro_winoconv6_fwd", &["x", "aff", "ip"], &["z"], WFWD6_SRC, opts())?,
             winv6: MetalKernel::new("kokoro_winoconv6_inv", &["yf", "bias", "res", "acc0", "acc1", "ip"], &["y", "part"], WINV6_SRC, opts())?,
             zero,
+            zero_f16,
         })
+    }
+
+    fn zero_for(&self, dt: Dtype) -> &Array {
+        match dt {
+            Dtype::Float16 => &self.zero_f16,
+            _ => &self.zero,
+        }
     }
 
     pub fn for_each_array(&self, f: &mut dyn FnMut(&Array)) {
         f(&self.zero);
+        f(&self.zero_f16);
     }
 
-    /// Per-tile statistics of `x` `[1, T, C]`: `[S, 3, C]`.
+    /// Per-tile statistics of `x` `[1, T, C]` (f32): `[S, 3, C]`.
     pub fn partials(&self, x: &Array) -> Result<Array> {
+        ensure!(x.ndim() == 3, "partials: expected [1, T, C], got {:?}", x.shape());
+        let c = x.shape()[2];
+        ensure!(c >= 1, "partials: no channels");
+        check_act(x, c, "partials input")?;
+        self.partials_act(x)
+    }
+
+    /// Per-tile statistics of `x` `[1, T, C]` (f32 or f16): `[S, 3, C]` f32.
+    pub fn partials_act(&self, x: &Array) -> Result<Array> {
         ensure!(x.ndim() == 3, "partials: expected [1, T, C], got {:?}", x.shape());
         let (t, c) = (x.shape()[1], x.shape()[2]);
         ensure!(c >= 1, "partials: no channels");
-        check_act(x, c, "partials input")?;
+        ensure!(matches!(x.dtype(), Dtype::Float32 | Dtype::Float16), "partials: expected f32/f16, got {:?}", x.dtype());
+        check_act_dtype(x, c, x.dtype(), "partials input")?;
         let s = (t + STAT_ROWS - 1) / STAT_ROWS;
         let ip = Array::from_slice(&[t, s], &[2]);
-        // SAFETY: x is [1, T, C] f32 with T >= 1 (checked). Thread (ch, s) reads rows
+        // SAFETY: x is [1, T, C] f32/f16 with T >= 1 (checked). Thread (ch, s) reads rows
         // [s*R, min(s*R+R, T)) of channel ch < C and writes
         // part[s, 0..3, ch]; the grid covers every (ch < C, s < S) exactly once (guarded).
         let out = unsafe {
@@ -1094,35 +1117,43 @@ impl FftKernels {
         out.into_iter().next().context("partials output")
     }
 
-    /// Fused upsampling epilogue (see `UPS_SRC`). `ym`: `[1, T_in, MU * ST * C]` (all taps of
-    /// the transposed conv), `bias` `[C]`, `xs` `[1, T_out, C]` with `T_out = T_in * ST (+ 1 if
-    /// refl)`. Returns (`[1, T_out, C]`, per-tile statistics `[S, 3, C]`).
+    /// Fused upsampling epilogue (see `UPS_SRC`), emitting f32 output.
     #[allow(clippy::too_many_arguments)]
     pub fn ups_epilogue(&self, ym: &Array, bias: &Array, xs: &Array, mu: i32, st: i32, pad: i32, refl: bool) -> Result<(Array, Array)> {
+        self.ups_epilogue_dtype(ym, bias, xs, mu, st, pad, refl, Dtype::Float32)
+    }
+
+    /// Fused upsampling epilogue emitting `out_dtype` (`Float32` or `Float16`), accepting `ym` and `xs` in `f32`/`f16`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ups_epilogue_dtype(&self, ym: &Array, bias: &Array, xs: &Array, mu: i32, st: i32, pad: i32, refl: bool, out_dtype: Dtype) -> Result<(Array, Array)> {
         ensure!(mu >= 1 && st >= 1 && pad >= 0, "ups_epilogue: bad taps / stride / padding {mu} {st} {pad}");
         ensure!(xs.ndim() == 3 && ym.ndim() == 3 && ym.shape()[0] == 1 && ym.shape()[1] >= 1, "ups_epilogue: bad ranks {:?} {:?}", ym.shape(), xs.shape());
         let t_in = ym.shape()[1];
         let (t_out, c) = (xs.shape()[1], xs.shape()[2]);
         ensure!(c > 0 && c % CB == 0 && ym.shape()[2] == mu * st * c, "ups_epilogue: bad shapes {:?} {:?}", ym.shape(), xs.shape());
-        check_act(xs, c, "ups_epilogue source")?;
-        check(ym, &[1, t_in, mu * st * c], "ups_epilogue taps")?;
+        ensure!(matches!(xs.dtype(), Dtype::Float32 | Dtype::Float16), "ups_epilogue source dtype {:?}", xs.dtype());
+        ensure!(matches!(ym.dtype(), Dtype::Float32 | Dtype::Float16), "ups_epilogue taps dtype {:?}", ym.dtype());
+        ensure!(matches!(out_dtype, Dtype::Float32 | Dtype::Float16), "ups_epilogue out dtype {:?}", out_dtype);
+        check_act_dtype(xs, c, xs.dtype(), "ups_epilogue source")?;
+        ensure!(ym.shape() == [1, t_in, mu * st * c], "ups_epilogue taps shape {:?}", ym.shape());
         ensure!((t_in as i64) * ((mu * st * c) as i64) < (i32::MAX as i64), "ups_epilogue: too long for 32-bit indexing");
         check(bias, &[c], "ups_epilogue bias")?;
         ensure!(t_out == (t_in - 1) * st + mu * st - 2 * pad + refl as i32, "ups_epilogue: length mismatch");
         let s = (t_out + 63) / 64;
         let ip = Array::from_slice(&[t_in, t_out], &[2]);
-        // SAFETY: ym [1, T_in, MU ST C], xs [1, T_out, C], bias [C], all f32, with T_out equal to
-        // the transposed conv's output length (checked). Threadgroup (channel block, 64-row tile);
-        // reads ym rows ti in [0, T_in) only (tf = tt + PAD < (T_in + MU - 1) ST by the length check),
-        // xs/out rows tau < T_out; writes out[tau, ch] once per tau < T_out and part[s, .., ch].
+        // SAFETY: ym [1, T_in, MU ST C], xs [1, T_out, C], bias [C] validated above, with T_out equal to
+        // the transposed conv's output length. Threadgroup (channel block, 64-row tile);
+        // reads ym rows ti in [0, T_in) only, xs/out rows tau < T_out; writes out[tau, ch] once per tau < T_out
+        // and part[s, .., ch] (always f32).
         let mut out = unsafe {
             self.ups.apply(
                 &[ym, bias, xs, &ip],
-                &[MetalKernelOutput { shape: vec![1, t_out, c], dtype: Dtype::Float32 }, MetalKernelOutput { shape: vec![s, 3, c], dtype: Dtype::Float32 }],
+                &[MetalKernelOutput { shape: vec![1, t_out, c], dtype: out_dtype }, MetalKernelOutput { shape: vec![s, 3, c], dtype: Dtype::Float32 }],
                 (c, RY, s),
                 (CB, RY, 1),
                 MetalKernelApplyOptions {
                     template_args: vec![
+                        ("OT".into(), TemplateArg::Dtype(out_dtype)),
                         ("MU".into(), TemplateArg::Int(mu)),
                         ("ST".into(), TemplateArg::Int(st)),
                         ("PAD".into(), TemplateArg::Int(pad)),
@@ -1354,7 +1385,7 @@ impl FftConv1d {
     /// Forward transform (with optional AdaIN + Snake prologue `aff` `[5, C]`): `[nf, S, 2C]`, or
     /// in compact mode `[32, 2S, C]`.
     pub fn transform_in(&self, kern: &FftKernels, x: &Array, aff: Option<&Array>) -> Result<Array> {
-        check_act(x, self.c, "fftconv input")?;
+        check_act_dtype(x, self.c, act_dtype(self.dtype), "fftconv input")?;
         if let Some(a) = aff {
             check(a, &[5, self.c], "fftconv affine")?;
         }
@@ -1452,18 +1483,19 @@ impl FftConv1d {
         for a in yf {
             ensure!(a.dtype() == self.dtype, "fftconv: product dtype {:?}, expected {:?}", a.dtype(), self.dtype);
         }
+        let act_dt = act_dtype(self.dtype);
         let want = [1, t, self.c];
         if let Some(r) = res {
-            check(r, &want, "fftconv residual")?;
+            check_dtype(r, &want, act_dt, "fftconv residual")?;
         }
         if let Some((a, b, lks)) = avg {
             ensure!(self.n == 64 || self.n == 128, "MRF averaging needs n = 64 or 128");
-            check(a, &want, "fftconv MRF acc0")?;
-            check(b, &want, "fftconv MRF acc1")?;
+            check_dtype(a, &want, act_dt, "fftconv MRF acc0")?;
+            check_dtype(b, &want, act_dt, "fftconv MRF acc1")?;
             ensure!((0..1000).contains(&lks), "fftconv: LeakyReLU slope x1000 must be in [0, 1000)");
         }
         let ip = Array::from_slice(&[t, q], &[2]);
-        let res_in = res.unwrap_or(&kern.zero);
+        let res_in = res.unwrap_or_else(|| kern.zero_for(act_dt));
         let (acc0, acc1, lks) = match avg {
             Some((a, b, l)) => (a, b, l),
             None => (res_in, res_in, 0),
@@ -1477,24 +1509,19 @@ impl FftConv1d {
             128 => (&kern.inv128, &v128),
             _ => (&kern.inv, &vgen),
         };
-        // SAFETY: product shapes / dtypes, residual and MRF operands ([1, T, C] f32) checked
-        // above; n, k, C as validated by `from_conv`. Threadgroup (channel block, tile s); reads
-        // the products of tile s for f < NF (compact: rows s and S + s of each slot), bias[ch],
-        // res / acc0 / acc1 [t, ch] for t < T (only when RES / AVG), tw[0..2N); writes y[t, ch]
-        // for each valid output t = D (q M + i) + r < T (each t belongs to exactly one (r, q, i))
-        // and part[s, 0..3, ch] (only when STATS; otherwise `part` is a 1-element placeholder
-        // the kernel never touches).
         let part_shape = if stats { vec![s, 3, self.c] } else { vec![1] };
+        let mut targs = self.template(false, res.is_some(), avg.is_some(), lks, cmp, stats);
+        targs.push(("AT".into(), TemplateArg::Dtype(act_dt)));
         let mut out = unsafe {
             inv.apply(
                 inputs,
                 &[
-                    MetalKernelOutput { shape: vec![1, t, self.c], dtype: Dtype::Float32 },
+                    MetalKernelOutput { shape: vec![1, t, self.c], dtype: act_dt },
                     MetalKernelOutput { shape: part_shape, dtype: Dtype::Float32 },
                 ],
                 (self.c, RY, s),
                 (CB, RY, 1),
-                MetalKernelApplyOptions { template_args: self.template(false, res.is_some(), avg.is_some(), lks, cmp, stats), ..Default::default() },
+                MetalKernelApplyOptions { template_args: targs, ..Default::default() },
             )?
         };
         let part = out.pop().context("fftconv part")?;
@@ -1607,7 +1634,7 @@ impl WinoConv1d {
 
     /// Input transform (optional AdaIN + Snake prologue `aff` `[5, C]`): `[6, S, C]`.
     pub fn transform_in(&self, kern: &FftKernels, x: &Array, aff: Option<&Array>) -> Result<Array> {
-        check_act(x, self.c, "winoconv input")?;
+        check_act_dtype(x, self.c, act_dtype(self.dtype), "winoconv input")?;
         if let Some(a) = aff {
             check(a, &[5, self.c], "winoconv affine")?;
         }
@@ -1663,40 +1690,37 @@ impl WinoConv1d {
         ensure!(t >= 1, "winoconv: empty signal");
         let (tt, nb, s) = self.tiles(t);
         ensure!(yf.shape() == [self.pts(), s, self.c] && yf.dtype() == self.dtype, "winoconv: product must be [{}, {s}, {}] {:?}, got {:?} {:?}", self.pts(), self.c, self.dtype, yf.shape(), yf.dtype());
+        let act_dt = act_dtype(self.dtype);
         let want = [1, t, self.c];
         if let Some(r) = res {
-            check(r, &want, "winoconv residual")?;
+            check_dtype(r, &want, act_dt, "winoconv residual")?;
         }
         if let Some((a, b, lks)) = avg {
-            check(a, &want, "winoconv MRF acc0")?;
-            check(b, &want, "winoconv MRF acc1")?;
+            check_dtype(a, &want, act_dt, "winoconv MRF acc0")?;
+            check_dtype(b, &want, act_dt, "winoconv MRF acc1")?;
             ensure!((0..1000).contains(&lks), "winoconv: LeakyReLU slope x1000 must be in [0, 1000)");
         }
         let ip = Array::from_slice(&[t, tt, nb], &[3]);
-        let res_in = res.unwrap_or(&kern.zero);
+        let res_in = res.unwrap_or_else(|| kern.zero_for(act_dt));
         let (acc0, acc1, lks) = match avg {
             Some((a, b, l)) => (a, b, l),
             None => (res_in, res_in, 0),
         };
         let blocks = self.d * nb;
-        // SAFETY: shapes / dtypes checked above. Threadgroup (channel block, phase r, tile
-        // block); thread g reads yf[a, r TT + j, ch] (a < m + 2) for its tile j < TT, bias[ch],
-        // res / acc0 / acc1 [t, ch] for t < T (only when RES / AVG); writes y[t, ch] for each valid
-        // output t = D (m j + i) + r < T, i < m (each t belongs to exactly one (r, j, i)) and part[blk, 0..3, ch]
-        // (only when STATS; otherwise `part` is a 1-element placeholder the kernel never touches).
         let part_shape = if stats { vec![blocks, 3, self.c] } else { vec![1] };
         let inv = if self.m == 4 { &kern.winv } else { &kern.winv6 };
         let mut out = unsafe {
             inv.apply(
                 &[yf, &self.bias, res_in, acc0, acc1, &ip],
                 &[
-                    MetalKernelOutput { shape: vec![1, t, self.c], dtype: Dtype::Float32 },
+                    MetalKernelOutput { shape: vec![1, t, self.c], dtype: act_dt },
                     MetalKernelOutput { shape: part_shape, dtype: Dtype::Float32 },
                 ],
                 (self.c, WTG * blocks, 1),
                 (CB, WTG, 1),
                 MetalKernelApplyOptions {
                     template_args: vec![
+                        ("AT".into(), TemplateArg::Dtype(act_dt)),
                         ("AVG".into(), TemplateArg::Bool(avg.is_some())),
                         ("LKS".into(), TemplateArg::Int(lks)),
                         ("D".into(), TemplateArg::Int(self.d)),
@@ -1787,7 +1811,7 @@ impl ShortFftConv1d {
 
     /// Forward transform (optional AdaIN + Snake prologue `aff` `[5, C]`): `[n/2, 2S, C]`.
     pub fn transform_in(&self, kern: &FftKernels, x: &Array, aff: Option<&Array>) -> Result<Array> {
-        check_act(x, self.c, "short fftconv input")?;
+        check_act_dtype(x, self.c, act_dtype(self.dtype), "short fftconv input")?;
         if let Some(a) = aff {
             check(a, &[5, self.c], "short fftconv affine")?;
         }
@@ -1832,39 +1856,35 @@ impl ShortFftConv1d {
         for a in yf {
             ensure!(a.dtype() == self.dtype, "short fftconv: product dtype {:?}, expected {:?}", a.dtype(), self.dtype);
         }
+        let act_dt = act_dtype(self.dtype);
         let want = [1, t, self.c];
         if let Some(r) = res {
-            check(r, &want, "short fftconv residual")?;
+            check_dtype(r, &want, act_dt, "short fftconv residual")?;
         }
         if let Some((a, b, lks)) = avg {
-            check(a, &want, "short fftconv MRF acc0")?;
-            check(b, &want, "short fftconv MRF acc1")?;
+            check_dtype(a, &want, act_dt, "short fftconv MRF acc0")?;
+            check_dtype(b, &want, act_dt, "short fftconv MRF acc1")?;
             ensure!((0..1000).contains(&lks), "short fftconv: LeakyReLU slope x1000 must be in [0, 1000)");
         }
         let ip = Array::from_slice(&[t, q], &[2]);
-        let res_in = res.unwrap_or(&kern.zero);
+        let res_in = res.unwrap_or_else(|| kern.zero_for(act_dt));
         let (acc0, acc1, lks) = match avg {
             Some((a, b, l)) => (a, b, l),
             None => (res_in, res_in, 0),
         };
         let part_shape = if stats { vec![nb, 3, self.c] } else { vec![1] };
-        // SAFETY: product shapes / dtypes, residual and MRF operands ([1, T, C] f32) checked
-        // above; n, k, C as validated by `from_fft`. Thread (c, g) of threadgroup (channel block,
-        // z) owns tile s = 8 z + g < S: reads rows s and S + s of each product slot, bias[ch],
-        // res / acc0 / acc1 [t, ch] for t < T (only when RES / AVG), tw[0..2N); writes y[t, ch]
-        // for each valid output t = D (q M + i) + r < T (each t belongs to exactly one
-        // (r, q, i)), and with STATS, thread g == 0 writes part[z, 0..3, ch] (z < NB). Every
-        // thread reaches the barrier (no early return before it).
+        let mut targs = self.template(false, res.is_some(), avg.is_some(), lks, stats);
+        targs.push(("AT".into(), TemplateArg::Dtype(act_dt)));
         let mut out = unsafe {
             kern.invs.apply(
                 &[&yf[0], &yf[1], &self.bias, res_in, acc0, acc1, &self.tw, &ip],
                 &[
-                    MetalKernelOutput { shape: vec![1, t, self.c], dtype: Dtype::Float32 },
+                    MetalKernelOutput { shape: vec![1, t, self.c], dtype: act_dt },
                     MetalKernelOutput { shape: part_shape, dtype: Dtype::Float32 },
                 ],
                 (self.c, RY, nb),
                 (CB, RY, 1),
-                MetalKernelApplyOptions { template_args: self.template(false, res.is_some(), avg.is_some(), lks, stats), ..Default::default() },
+                MetalKernelApplyOptions { template_args: targs, ..Default::default() },
             )?
         };
         let part = out.pop().context("short fftconv part")?;
@@ -2013,17 +2033,29 @@ fn twiddles(n: i32) -> Array {
     Array::from_slice(&tw, &[2 * n])
 }
 
+fn act_dtype(dt: Dtype) -> Dtype {
+    if dt == Dtype::Float16 { Dtype::Float16 } else { Dtype::Float32 }
+}
+
 /// `a` must be a `[1, T, C]` f32 activation with `T >= 1`.
 /// The kernels index rows with 32-bit `t * C + ch`, so `T * C` must fit in an `i32`.
 pub(crate) fn check_act(a: &Array, c: i32, what: &str) -> Result<()> {
-    ensure!(a.ndim() == 3 && a.shape()[0] == 1 && a.shape()[1] >= 1 && a.shape()[2] == c && a.dtype() == Dtype::Float32, "{what}: expected [1, T >= 1, {c}] f32, got {:?} {:?}", a.shape(), a.dtype());
+    check_act_dtype(a, c, Dtype::Float32, what)
+}
+
+pub(crate) fn check_act_dtype(a: &Array, c: i32, dt: Dtype, what: &str) -> Result<()> {
+    ensure!(a.ndim() == 3 && a.shape()[0] == 1 && a.shape()[1] >= 1 && a.shape()[2] == c && a.dtype() == dt, "{what}: expected [1, T >= 1, {c}] {dt:?}, got {:?} {:?}", a.shape(), a.dtype());
     ensure!((a.shape()[1] as i64) * (c as i64) < i32::MAX as i64, "{what}: {} x {c} elements exceed the kernels' 32-bit indexing", a.shape()[1]);
     Ok(())
 }
 
 /// `a` must have exactly `shape` and dtype f32.
 pub(crate) fn check(a: &Array, shape: &[i32], what: &str) -> Result<()> {
-    ensure!(a.shape() == shape && a.dtype() == Dtype::Float32, "{what}: expected {shape:?} f32, got {:?} {:?}", a.shape(), a.dtype());
+    check_dtype(a, shape, Dtype::Float32, what)
+}
+
+pub(crate) fn check_dtype(a: &Array, shape: &[i32], dt: Dtype, what: &str) -> Result<()> {
+    ensure!(a.shape() == shape && a.dtype() == dt, "{what}: expected {shape:?} {dt:?}, got {:?} {:?}", a.shape(), a.dtype());
     Ok(())
 }
 

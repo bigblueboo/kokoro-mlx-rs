@@ -489,6 +489,11 @@ impl CpuAcoustic {
     }
 
     fn f0n_with_arena(&self, shared: &[f32], frames: usize, s_pred: &[f32], arena: &Mutex<Arena>) -> Result<(Vec<f32>, Vec<f32>)> {
+        let mut ar = arena.lock().unwrap_or_else(|e| e.into_inner());
+        self.f0n_with_arena_mut(shared, frames, s_pred, &mut ar, self.workers)
+    }
+
+    fn f0n_with_arena_mut(&self, shared: &[f32], frames: usize, s_pred: &[f32], ar: &mut Arena, nw: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         ensure!(frames >= 1 && shared.len() == 512 * frames && s_pred.len() == 128, "f0n: bad input sizes");
         let mut out = [vec![0f32; 2 * frames], vec![0f32; 2 * frames]];
         let styles: Vec<Vec<(Vec<f32>, Vec<f32>)>> = [&self.f0_blocks, &self.n_blocks]
@@ -496,14 +501,13 @@ impl CpuAcoustic {
             .map(|bl| bl.iter().map(|b| (b.norm1.project(s_pred), b.norm2.project(s_pred))).collect())
             .collect();
         let t2 = 2 * frames;
-        let mut ar = arena.lock().unwrap_or_else(|e| e.into_inner());
         let bx = Buf::of_ref(shared);
         let (ya, yb) = (ar.get(0, t2 * 512), ar.get(1, t2 * 512));
         let (r1, r2) = (ar.get(2, (t2 + 2) * 512), ar.get(3, (t2 + 2) * 512));
         let bo = [Buf::of(&mut out[0]), Buf::of(&mut out[1])];
-        let sb = self.sme_bufs(&mut ar, 4, self.f0_blocks.iter().chain(&self.n_blocks), [frames, frames, t2]);
+        let sb = self.sme_bufs(ar, 4, self.f0_blocks.iter().chain(&self.n_blocks), [frames, frames, t2]);
         let sb = sb.as_ref();
-        team::run(self.workers, |ctx| {
+        team::run(nw, |ctx| {
             let mut ls = BlkScratch::default();
             for (bi, (bl, proj)) in [(&self.f0_blocks, &self.f0_proj), (&self.n_blocks, &self.n_proj)].into_iter().enumerate() {
                 let st = &styles[bi];
@@ -526,7 +530,7 @@ impl CpuAcoustic {
                 ctx.barrier();
             }
         });
-        drop(ar);
+        let _ = ar;
         let [f, n] = out;
         Ok((f, n))
     }
@@ -575,13 +579,180 @@ impl CpuAcoustic {
     /// decoder front end (`encode` + `decode[0..3]`), and harmonic source + STFT on the CPU
     /// (zero GPU work). Returns `(x_pre_nlc [2F * 512], har_nlc [(120F + 1) * 22])`.
     pub fn prepare_ane(&self, shared: &[f32], asr: &[f32], frames: usize, ref_s: &[f32], noise: &Noise) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.prepare_ane_nw(shared, asr, frames, ref_s, noise, self.workers)
+    }
+
+    /// Harmonic source `m_source.l_linear` weight (`[9]`) and bias, for fused GPU source+STFT.
+    pub fn source_linear(&self) -> (&[f32], f32) {
+        (&self.lin_w, self.lin_b)
+    }
+
+    /// Lock-free single-thread ANE preparation using a thread-local arena (`team::run(1)`):
+    /// ideal for multiple parallel `kokoro-ane-prep` workers with zero pool/mutex contention.
+    pub fn prepare_ane_st(&self, shared: &[f32], asr: &[f32], frames: usize, ref_s: &[f32], noise: &Noise) -> Result<(Vec<f32>, Vec<f32>)> {
+        self.prepare_ane_nw(shared, asr, frames, ref_s, noise, 1)
+    }
+
+    /// Lock-free single-thread exact-FP32 `F0` ONLY prediction (`F0[0..2] + F0_proj`, 3 blocks —
+    /// half the SME work of `f0n_st`! Pairs with N-only fused ANE frontend `ane_front_n` for zero
+    /// pitch/phase drift).
+    pub fn f0_only_st(&self, shared: &[f32], frames: usize, ref_s: &[f32]) -> Result<Vec<f32>> {
+        ensure!(frames >= 1 && frames <= crate::duration::MAX_FRAMES, "f0_only_st: bad frames {frames}");
+        ensure!(shared.len() == 512 * frames && ref_s.len() == 256, "f0_only_st: bad input sizes");
+        thread_local! {
+            static TL_F0_ONLY_ARENA: std::cell::RefCell<Arena> = std::cell::RefCell::new(Arena::default());
+        }
+        TL_F0_ONLY_ARENA.with(|cell| {
+            let mut ar = cell.borrow_mut();
+            let s_pred = &ref_s[128..];
+            let mut out = vec![0f32; 2 * frames];
+            let st: Vec<(Vec<f32>, Vec<f32>)> = self.f0_blocks.iter().map(|b| (b.norm1.project(s_pred), b.norm2.project(s_pred))).collect();
+            let t2 = 2 * frames;
+            let bx = Buf::of_ref(shared);
+            let (ya, yb) = (ar.get(0, t2 * 512), ar.get(1, t2 * 512));
+            let (r1, r2) = (ar.get(2, (t2 + 2) * 512), ar.get(3, (t2 + 2) * 512));
+            let bo = Buf::of(&mut out);
+            let sb = self.sme_bufs(&mut ar, 4, self.f0_blocks.iter(), [frames, frames, t2]);
+            let sb = sb.as_ref();
+            team::run(1, |ctx| {
+                let mut ls = BlkScratch::default();
+                self.f0_blocks[0].forward(ctx, frames, bx, ya, &st[0].0, &st[0].1, r1, r2, sb, &mut ls);
+                self.f0_blocks[1].forward(ctx, frames, ya, yb, &st[1].0, &st[1].1, r1, r2, sb, &mut ls);
+                self.f0_blocks[2].forward(ctx, t2, yb, ya, &st[2].0, &st[2].1, r1, r2, sb, &mut ls);
+                // SAFETY: single-threaded team::run(1), exclusive access to ya and bo.
+                let y = unsafe { ya.read() };
+                let o = unsafe { bo.part(0, t2) };
+                for r in 0..t2 {
+                    let mut acc = 0f32;
+                    for (v, wv) in y[r * 256..r * 256 + 256].iter().zip(&self.f0_proj.0) {
+                        acc = v.mul_add(*wv, acc);
+                    }
+                    o[r] = acc + self.f0_proj.1;
+                }
+            });
+            Ok(out)
+        })
+    }
+
+    /// Lock-free single-thread exact-FP32 `F0/N` prediction only (skips decoder frontend AND
+    /// harmonic source/STFT, which run on M4 ANE + Metal GPU). Uses 0% Metal GPU.
+    pub fn f0n_st(&self, shared: &[f32], frames: usize, ref_s: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(frames >= 1 && frames <= crate::duration::MAX_FRAMES, "f0n_st: bad frames {frames}");
+        ensure!(shared.len() == 512 * frames && ref_s.len() == 256, "f0n_st: bad input sizes");
+        thread_local! {
+            static TL_F0N_ONLY_ARENA: std::cell::RefCell<Arena> = std::cell::RefCell::new(Arena::default());
+        }
+        TL_F0N_ONLY_ARENA.with(|cell| {
+            let mut ar = cell.borrow_mut();
+            self.f0n_with_arena_mut(shared, frames, &ref_s[128..], &mut ar, 1)
+        })
+    }
+
+    /// Lock-free single-thread exact-FP32 `F0/N + harmonic_spec` preparation on CPU (skips all 5
+    /// decoder frontend blocks `encode + decode[0..3]`, which run on M4 ANE via `AneEngine::run_frontend`).
+    /// Uses 0% Metal GPU and returns `(f0 [2F], n [2F], har_nlc [(120F+1)*22])`.
+    pub fn prepare_f0n_har_st(&self, shared: &[f32], frames: usize, ref_s: &[f32], noise: &Noise) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        ensure!(frames >= 1 && frames <= crate::duration::MAX_FRAMES, "prepare_f0n_har_st: bad frames {frames}");
+        ensure!(shared.len() == 512 * frames && ref_s.len() == 256, "prepare_f0n_har_st: bad input sizes");
+        let d0 = 2 * frames;
+        ensure!(d0 < 32768, "prepare_f0n_har_st: {d0} F0 frames exceed fixed-point range");
+        with_noise(noise, frames, |src| {
+            thread_local! {
+                static TL_F0N_ARENA: std::cell::RefCell<Arena> = std::cell::RefCell::new(Arena::default());
+            }
+            TL_F0N_ARENA.with(|cell| {
+                let mut ar = cell.borrow_mut();
+                let (f0, n) = self.f0n_with_arena_mut(shared, frames, &ref_s[128..], &mut ar, 1)?;
+                let l = d0 * UPSAMPLE_SCALE;
+                let th = l / HOP + 1;
+                let sig = ar.get(5, l + 2 * (N_FFT / 2));
+                let har = ar.get(6, (th + 5) * 22);
+                src.resolve(&f0);
+                if let Some(Err(e)) = src.v.get() {
+                    anyhow::bail!("drawing the source noise: {e}");
+                }
+                let (phase, noise_v) = src.get(l);
+                // SAFETY: single-threaded exclusive access to `TL_F0N_ARENA` buffers `sig` and `har`.
+                unsafe {
+                    let o = sig.part(10, 10 + l);
+                    source::source_range(&f0, &phase, &noise_v, &self.lin_w, self.lin_b, 0, l / 4, o);
+                    let p = sig.part(0, l + 20);
+                    for i in 1..=10 {
+                        p[10 - i] = p[10 + i];
+                        let j = l - 1 - i;
+                        p[l + 9 + i] = p[10 + j];
+                    }
+                    let sg = sig.read();
+                    let ho = har.part(0, th * 22);
+                    source::stft_range(sg, 0, th, ho);
+                    let har_out = har.part_ref(0, th * 22).to_vec();
+                    Ok((f0, n, har_out))
+                }
+            })
+        })
+    }
+
+    /// Pure lightweight NEON harmonic source + STFT on CPU given `f0` (`[2F]`) from ANE `AneFront`
+    /// v2 (`has_f0n = true`): uses 0% Metal GPU and 0% CPU SME! Returns `har_nlc [(120F+1)*22]`.
+    pub fn prepare_har_from_f0_st(&self, f0: &[f32], frames: usize, noise: &Noise) -> Result<Vec<f32>> {
+        ensure!(frames >= 1 && frames <= crate::duration::MAX_FRAMES, "prepare_har_from_f0_st: bad frames {frames}");
+        let d0 = 2 * frames;
+        ensure!(f0.len() == d0, "prepare_har_from_f0_st: f0 len {} != {}", f0.len(), d0);
+        ensure!(d0 < 32768, "prepare_har_from_f0_st: {d0} F0 frames exceed fixed-point range");
+        with_noise(noise, frames, |src| {
+            thread_local! {
+                static TL_HAR_ARENA: std::cell::RefCell<Arena> = std::cell::RefCell::new(Arena::default());
+            }
+            TL_HAR_ARENA.with(|cell| {
+                let mut ar = cell.borrow_mut();
+                let l = d0 * UPSAMPLE_SCALE;
+                let th = l / HOP + 1;
+                let sig = ar.get(5, l + 2 * (N_FFT / 2));
+                let har = ar.get(6, (th + 5) * 22);
+                src.resolve(f0);
+                if let Some(Err(e)) = src.v.get() {
+                    anyhow::bail!("drawing the source noise: {e}");
+                }
+                let (phase, noise_v) = src.get(l);
+                // SAFETY: single-threaded exclusive access to `TL_HAR_ARENA` buffers `sig` and `har`.
+                unsafe {
+                    let o = sig.part(10, 10 + l);
+                    source::source_range(f0, &phase, &noise_v, &self.lin_w, self.lin_b, 0, l / 4, o);
+                    let p = sig.part(0, l + 20);
+                    for i in 1..=10 {
+                        p[10 - i] = p[10 + i];
+                        let j = l - 1 - i;
+                        p[l + 9 + i] = p[10 + j];
+                    }
+                    let sg = sig.read();
+                    let ho = har.part(0, th * 22);
+                    source::stft_range(sg, 0, th, ho);
+                    Ok(har.part_ref(0, th * 22).to_vec())
+                }
+            })
+        })
+    }
+
+    fn prepare_ane_nw(&self, shared: &[f32], asr: &[f32], frames: usize, ref_s: &[f32], noise: &Noise, nw: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         ensure!(frames >= 1 && frames <= crate::duration::MAX_FRAMES, "prepare_ane: bad frames {frames}");
         ensure!(asr.len() == 512 * frames && ref_s.len() == 256, "prepare_ane: bad input sizes");
         let d0 = 2 * frames;
         ensure!(d0 < 32768, "prepare_ane: {d0} F0 frames exceed fixed-point range");
         with_noise(noise, frames, |src| {
-            let (f0, n) = self.f0n_with_arena(shared, frames, &ref_s[128..], &self.ane_arena)?;
-            self.prepare_ane_from_f0n(asr, frames, &f0, &n, &ref_s[..128], src)
+            if nw == 1 {
+                thread_local! {
+                    static TL_ARENA: std::cell::RefCell<Arena> = std::cell::RefCell::new(Arena::default());
+                }
+                TL_ARENA.with(|cell| {
+                    let mut ar = cell.borrow_mut();
+                    let (f0, n) = self.f0n_with_arena_mut(shared, frames, &ref_s[128..], &mut ar, 1)?;
+                    self.prepare_ane_from_f0n_mut(asr, frames, &f0, &n, &ref_s[..128], src, &mut ar, 1)
+                })
+            } else {
+                let mut ar = self.ane_arena.lock().unwrap_or_else(|e| e.into_inner());
+                let (f0, n) = self.f0n_with_arena_mut(shared, frames, &ref_s[128..], &mut ar, nw)?;
+                self.prepare_ane_from_f0n_mut(asr, frames, &f0, &n, &ref_s[..128], src, &mut ar, nw)
+            }
         })
     }
 
@@ -589,17 +760,19 @@ impl CpuAcoustic {
     pub fn prepare_ane_f0n(&self, asr: &[f32], f0: &[f32], n: &[f32], s_dec: &[f32], noise: &Noise) -> Result<(Vec<f32>, Vec<f32>)> {
         let frames = asr.len() / 512;
         ensure!(frames >= 1 && asr.len() == 512 * frames && f0.len() == 2 * frames && n.len() == 2 * frames && s_dec.len() == 128, "prepare_ane_f0n: bad sizes");
-        with_noise(noise, frames, |src| self.prepare_ane_from_f0n(asr, frames, f0, n, s_dec, src))
+        with_noise(noise, frames, |src| {
+            let mut ar = self.ane_arena.lock().unwrap_or_else(|e| e.into_inner());
+            self.prepare_ane_from_f0n_mut(asr, frames, f0, n, s_dec, src, &mut ar, self.workers)
+        })
     }
 
-    fn prepare_ane_from_f0n(&self, asr: &[f32], frames: usize, f0: &[f32], n: &[f32], s: &[f32], src: &PendingSrc) -> Result<(Vec<f32>, Vec<f32>)> {
+    fn prepare_ane_from_f0n_mut(&self, asr: &[f32], frames: usize, f0: &[f32], n: &[f32], s: &[f32], src: &PendingSrc, ar: &mut Arena, nw: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         let f = frames;
         let t2 = 2 * f;
         let l = t2 * UPSAMPLE_SCALE;
         let th = l / HOP + 1;
         let st_enc = (self.encode.norm1.project(s), self.encode.norm2.project(s));
         let st_dec: Vec<_> = self.decode.iter().map(|b| (b.norm1.project(s), b.norm2.project(s))).collect();
-        let mut ar = self.ane_arena.lock().unwrap_or_else(|e| e.into_inner());
         let fe_in = ar.get(0, t2 * 1090);
         let fe_out = ar.get(1, t2 * 1090);
         let r1 = ar.get(2, (t2 + 2) * 1090);
@@ -607,9 +780,9 @@ impl CpuAcoustic {
         let extra = ar.get(4, f * 66);
         let sig = ar.get(5, l + 2 * (N_FFT / 2));
         let har = ar.get(6, (th + 5) * 22);
-        let sbf = self.sme_bufs(&mut ar, 16, std::iter::once(&self.encode).chain(&self.decode), [f; 3]);
+        let sbf = self.sme_bufs(ar, 16, std::iter::once(&self.encode).chain(&self.decode), [f; 3]);
         let sbf = sbf.as_ref();
-        team::run(self.workers, |ctx| {
+        team::run(nw, |ctx| {
             let mut ls = BlkScratch::default();
             {
                 let (a, e) = ctx.share(f);

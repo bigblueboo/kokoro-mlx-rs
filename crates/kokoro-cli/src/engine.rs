@@ -39,7 +39,7 @@ use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver};
+use std::sync::mpsc::{channel, sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
 use std::time::{Duration, Instant};
@@ -259,7 +259,19 @@ pub enum Lane {
 /// When `ane = Some((ane_ratio, min_tokens, bucket_floor))`, routes the longest eligible jobs
 /// (`tokens >= min_tokens`, highest ANE bucket fill factor) to the ANE up to the balanced split
 /// point, then splits remaining jobs between GPU and optional CPU. Pure function of `tokens`.
+#[allow(dead_code)]
 pub fn lanes_for_all(tokens: &[usize], cpu_ratio: Option<f64>, ane: Option<(f64, usize, f64)>) -> Vec<Lane> {
+    lanes_for_all_capped(tokens, cpu_ratio, ane, usize::MAX)
+}
+
+/// Same as `lanes_for_all`, additionally restricting ANE routing to jobs with `tokens <= max_ane_tokens`
+/// (e.g. so SLC-resident `t1200` buckets take medium/short utterances while the GPU takes the longest ones).
+pub fn lanes_for_all_capped(
+    tokens: &[usize],
+    cpu_ratio: Option<f64>,
+    ane: Option<(f64, usize, f64)>,
+    max_ane_tokens: usize,
+) -> Vec<Lane> {
     let n = tokens.len();
     let Some((ane_ratio, min_tokens, bucket_floor)) = ane else {
         return match cpu_ratio {
@@ -275,21 +287,83 @@ pub fn lanes_for_all(tokens: &[usize], cpu_ratio: Option<f64>, ane: Option<(f64,
     let total_w: f64 = tokens.iter().map(|&t| t as f64 + 8.0).sum();
 
     let mut lane = vec![Lane::Gpu; n];
-    let (mut ane_time, mut ane_w) = (0.0f64, 0.0f64);
-    for &j in &canon {
-        if tokens[j] < min_tokens {
-            break;
+    // Special 0%-GPU heterogeneous mode: when `ane_ratio == 0.0` AND `cpu_ratio = Some(cr)`
+    // (user explicitly requested both `--ane-ratio 0.0` and `--acoustic-cpu-workers N > 0`),
+    // split eligible jobs ONLY between ANE and CPU SME with ZERO MLX GPU contention!
+    if ane_ratio == 0.0 {
+        if let Some(cr) = cpu_ratio {
+            let (mut ane_c, mut cpu_c) = (0.0f64, 0.0f64);
+            for &j in &canon {
+                let w = tokens[j] as f64 + 8.0;
+                if tokens[j] >= min_tokens && tokens[j] <= max_ane_tokens {
+                    if cpu_c + cr * w < ane_c + w {
+                        cpu_c += cr * w;
+                        lane[j] = Lane::Cpu;
+                    } else {
+                        ane_c += w;
+                        lane[j] = Lane::Ane;
+                    }
+                } else {
+                    cpu_c += cr * w;
+                    lane[j] = Lane::Cpu;
+                }
+            }
+            return lane;
         }
-        let w = tokens[j] as f64 + 8.0;
-        let next_ane_time = ane_time + ane_ratio * w.max(bucket_floor);
-        let rem_time_if_kept = (total_w - ane_w) / non_ane_rate;
-        let rem_time_if_moved = (total_w - ane_w - w) / non_ane_rate;
-        let makespan_keep = ane_time.max(rem_time_if_kept);
-        let makespan_move = next_ane_time.max(rem_time_if_moved);
-        if makespan_move < makespan_keep {
-            lane[j] = Lane::Ane;
-            ane_time = next_ane_time;
-            ane_w += w;
+    }
+    let (mut ane_time, mut ane_w) = (0.0f64, 0.0f64);
+    if bucket_floor <= 0.0 {
+        // Multi-utterance packed ANE mode: take complementary longest + shortest eligible jobs
+        // (outside-in) so ANE pairs 9+1, 8+2, 7+3 rows to ~98% fill while GPU gets sweet-spot
+        // chunks without short-sentence launch overhead.
+        let elig: Vec<usize> = canon
+            .iter()
+            .copied()
+            .filter(|&j| tokens[j] >= min_tokens && tokens[j] <= max_ane_tokens)
+            .collect();
+        let (mut lo, mut hi) = (0usize, elig.len());
+        let mut take_front = true;
+        while lo < hi {
+            let j = if take_front {
+                let x = elig[lo];
+                lo += 1;
+                x
+            } else {
+                hi -= 1;
+                elig[hi]
+            };
+            take_front = !take_front;
+            let w = tokens[j] as f64 + 8.0;
+            let next_ane_time = ane_time + ane_ratio * w;
+            let rem_time_if_kept = (total_w - ane_w) / non_ane_rate;
+            let rem_time_if_moved = (total_w - ane_w - w) / non_ane_rate;
+            let makespan_keep = ane_time.max(rem_time_if_kept);
+            let makespan_move = next_ane_time.max(rem_time_if_moved);
+            if makespan_move < makespan_keep {
+                lane[j] = Lane::Ane;
+                ane_time = next_ane_time;
+                ane_w += w;
+            }
+        }
+    } else {
+        for &j in &canon {
+            if tokens[j] < min_tokens {
+                break;
+            }
+            if tokens[j] > max_ane_tokens {
+                continue;
+            }
+            let w = tokens[j] as f64 + 8.0;
+            let next_ane_time = ane_time + ane_ratio * w.max(bucket_floor);
+            let rem_time_if_kept = (total_w - ane_w) / non_ane_rate;
+            let rem_time_if_moved = (total_w - ane_w - w) / non_ane_rate;
+            let makespan_keep = ane_time.max(rem_time_if_kept);
+            let makespan_move = next_ane_time.max(rem_time_if_moved);
+            if makespan_move < makespan_keep {
+                lane[j] = Lane::Ane;
+                ane_time = next_ane_time;
+                ane_w += w;
+            }
         }
     }
 
@@ -309,6 +383,67 @@ pub fn lanes_for_all(tokens: &[usize], cpu_ratio: Option<f64>, ane: Option<(f64,
         }
     }
     lane
+}
+
+/// Interleave `order` for packed ANE mode: order ANE jobs outside-in (largest, smallest, ...)
+/// so `r=10` batches pack immediately to 9–10 rows from the very first batch without waiting for
+/// the end of the corpus. Does not affect lane assignment or output bytes.
+fn interleave_ane_order_packed(order: &[usize], lanes: &[Lane]) -> Vec<usize> {
+    let mut ane_raw = Vec::new();
+    let mut other_jobs = Vec::new();
+    for &j in order {
+        if lanes[j] == Lane::Ane {
+            ane_raw.push(j);
+        } else {
+            other_jobs.push(j);
+        }
+    }
+    if ane_raw.is_empty() {
+        return order.to_vec();
+    }
+    // Outside-in pairing of ANE jobs: largest, smallest, 2nd-largest, 2nd-smallest, ...
+    // Always run this even when 100% of jobs go to ANE (`other_jobs.is_empty()`), so packed
+    // buckets pair complementary lengths to ~94-97% fill from the very first batch!
+    let mut ane_jobs = Vec::with_capacity(ane_raw.len());
+    let (mut lo, mut hi) = (0usize, ane_raw.len());
+    while lo < hi {
+        ane_jobs.push(ane_raw[lo]);
+        lo += 1;
+        if lo < hi {
+            hi -= 1;
+            ane_jobs.push(ane_raw[hi]);
+        }
+    }
+    if other_jobs.is_empty() {
+        return ane_jobs;
+    }
+    let mut out = Vec::with_capacity(order.len());
+    let (mut ai, mut oi) = (0usize, 0usize);
+    // Start 1 GPU job + 2 ANE jobs immediately so BOTH the GPU and ANE pipelines light up in the
+    // very first text batches (~0.05 s) with zero cold-start starvation!
+    if oi < other_jobs.len() {
+        out.push(other_jobs[oi]);
+        oi += 1;
+    }
+    for _ in 0..3 {
+        if ai < ane_jobs.len() {
+            out.push(ane_jobs[ai]);
+            ai += 1;
+        }
+    }
+    while ai < ane_jobs.len() || oi < other_jobs.len() {
+        if oi < other_jobs.len() {
+            out.push(other_jobs[oi]);
+            oi += 1;
+        }
+        for _ in 0..2 {
+            if ai < ane_jobs.len() {
+                out.push(ane_jobs[ai]);
+                ai += 1;
+            }
+        }
+    }
+    out
 }
 
 /// Interleave `order` across ANE and non-ANE lanes so both lanes receive work immediately (4 GPU
@@ -810,11 +945,25 @@ pub(crate) struct Plan<'a> {
     pub ane: &'a [bool],
 }
 
+/// Result of ANE CPU preparation: either ready for ANE execution, or rerouted to the GPU lane
+/// (e.g. when actual expanded frame count exceeds the largest resident ANE bucket).
+pub(crate) enum AnePrep<P, O> {
+    Ready(P),
+    RerouteGpu(O),
+}
+
 /// Pipelined ANE lane callbacks: `prep` prepares ANE inputs on the CPU (0 % GPU) for job `k+1`
 /// concurrently while `exec` runs `AneEngine::synthesize` for job `k`.
 pub(crate) struct AneLaneFns<'a, O, P, R> {
-    pub prep: &'a (dyn Fn(usize, O) -> Result<P> + Sync),
-    pub exec: &'a (dyn Fn(usize, P) -> Result<R> + Sync),
+    pub prep: &'a (dyn Fn(usize, usize, O) -> Result<AnePrep<P, O>> + Sync),
+    pub prep_batch: Option<&'a (dyn Fn(usize, Vec<(usize, O)>) -> Result<Vec<(usize, AnePrep<P, O>)>> + Sync)>,
+    pub exec_batch: &'a (dyn Fn(Vec<(usize, P)>) -> Result<Vec<(usize, R)>> + Sync),
+    pub item_rows: &'a (dyn Fn(&P) -> usize + Sync),
+    pub pack_cap: usize,
+    pub max_items: usize,
+    pub default_prep: usize,
+    pub prep_gpu_count: usize,
+    pub exec_workers: usize,
 }
 
 /// Fault injection for the tests: refuse to spawn threads whose name starts with this.
@@ -891,7 +1040,8 @@ pub(crate) fn run_core<O: Send, P: Send, R: Send>(
 ) -> Result<PipelineStats> {
     let secs = |t: Instant| t.duration_since(t0).as_secs_f64();
     let ctl = Ctl { cancel: AtomicBool::new(false), err: Mutex::new(None), gate: Gate::new(), text_gate: Gate::new() };
-    let wait_text = std::env::var("KOKORO_CPU_WAIT_TEXT").is_ok_and(|v| v == "1");
+    let wait_text = std::env::var("KOKORO_CPU_WAIT_TEXT").is_ok_and(|v| v == "1")
+        || (ane_acoustic.is_some() && cpu_acoustic.is_some() && !plan.ane.iter().all(|&b| !b));
     let text_left = AtomicUsize::new(1); // spawner holds 1 until all text workers are spawned
     let times = Mutex::new(Times::default());
     let next_batch = AtomicUsize::new(0);
@@ -1017,72 +1167,524 @@ pub(crate) fn run_core<O: Send, P: Send, R: Send>(
             }
         }
         drop(spawner_text);
+        let ttx_reroute = if has_ane { Some(ttx.clone()) } else { None };
         drop(ttx);
         drop(ctx_cpu);
         drop(atx_ane);
-        // The ANE hybrid acoustic lane: 1-job pipelined `prep` (CPU, 0 % GPU) -> `exec` (ANE + Metal).
+        // The ANE hybrid acoustic lane: pipelined CPU `prep` -> FFD row-packed `exec` (ANE + Metal).
         if let Some(af) = ane_acoustic.filter(|_| !ctl.cancelled()) {
-            let (ptx, prx) = sync_channel::<(usize, P, f64)>(2);
-            let consumer = aqueue.consumer();
+            let (ptx, prx) = sync_channel::<(usize, P, f64)>(64);
+            let default_prep = af.default_prep;
+            let prep_threads: usize = std::env::var("KOKORO_ANE_PREP_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(default_prep)
+                .clamp(1, 8);
             let prep_fn = af.prep;
-            let r_prep = spawn(s, "kokoro-ane-prep".into(), hooks, move || {
-                let _consumer = consumer;
-                guarded(ctl, "ANE prep", || loop {
-                    if ctl.cancelled() {
-                        return Ok(());
+            let prep_batch_fn = af.prep_batch;
+            let prep_gpu_count = af.prep_gpu_count;
+            let prep_batch_max: usize = std::env::var("KOKORO_ANE_PREP_BATCH")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4)
+                .clamp(1, 16);
+            let prep_wait_text: usize = std::env::var("KOKORO_ANE_PREP_WAIT_TEXT")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(if prep_gpu_count > 0 && prep_gpu_count < usize::MAX { 1 } else { 0 });
+            for pw in 0..prep_threads {
+                let consumer = aqueue.consumer();
+                let ptx = ptx.clone();
+                let ttx_r = ttx_reroute.clone();
+                let should_wait_text = prep_wait_text > 0 && prep_gpu_count < usize::MAX
+                    && pw >= prep_gpu_count.saturating_add(prep_wait_text.saturating_sub(1));
+                let is_gpu_prep = pw < prep_gpu_count;
+                let r_prep = spawn(s, format!("kokoro-ane-prep-{pw}"), hooks, move || {
+                    let _consumer = consumer;
+                    let _ttx_keep = &ttx_r;
+                    if should_wait_text {
+                        ctl.text_gate.wait();
                     }
-                    let msg = match lock(&aqueue.rx).as_ref() {
-                        Some(rx) => rx.recv().ok(),
-                        None => None,
-                    };
-                    let Some(m) = msg else { return Ok(()) };
-                    if ctl.cancelled() {
-                        return Ok(());
-                    }
-                    let prepared = prep_fn(m.job, m.out)?;
-                    if ptx.send((m.job, prepared, m.text_s)).is_err() {
-                        return Ok(());
-                    }
+                    let mut calls = 0usize;
+                    guarded(ctl, "ANE prep", || loop {
+                        if ctl.cancelled() {
+                            return Ok(());
+                        }
+                        let mut batch_msgs: Vec<TextMsg<O>> = Vec::new();
+                        {
+                            let rx_guard = lock(&aqueue.rx);
+                            let Some(rx) = rx_guard.as_ref() else { return Ok(()) };
+                            let Ok(first) = rx.recv() else { return Ok(()) };
+                            batch_msgs.push(first);
+                            // Non-blocking micro-batch drain for GPU prep (first 2 calls stay size 1 for instant first_exec!).
+                            let target_b = if is_gpu_prep && prep_batch_fn.is_some() && calls >= 2 { prep_batch_max } else { 1 };
+                            while batch_msgs.len() < target_b {
+                                match rx.try_recv() {
+                                    Ok(m) => batch_msgs.push(m),
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        calls += 1;
+                        if ctl.cancelled() {
+                            return Ok(());
+                        }
+                        if let Some(pbf) = prep_batch_fn.filter(|_| is_gpu_prep) {
+                            let text_ss: Vec<f64> = batch_msgs.iter().map(|m| m.text_s).collect();
+                            let req: Vec<(usize, O)> = batch_msgs.into_iter().map(|m| (m.job, m.out)).collect();
+                            let outs = pbf(pw, req)?;
+                            for ((job, res), text_s) in outs.into_iter().zip(text_ss.into_iter()) {
+                                match res {
+                                    AnePrep::Ready(prepared) => {
+                                        if ptx.send((job, prepared, text_s)).is_err() {
+                                            return Ok(());
+                                        }
+                                    }
+                                    AnePrep::RerouteGpu(orig_out) => {
+                                        if let Some(tx) = &ttx_r {
+                                            if tx.send(TextMsg { job, out: orig_out, text_s }).is_err() {
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for m in batch_msgs {
+                                match prep_fn(pw, m.job, m.out)? {
+                                    AnePrep::Ready(prepared) => {
+                                        if ptx.send((m.job, prepared, m.text_s)).is_err() {
+                                            return Ok(());
+                                        }
+                                    }
+                                    AnePrep::RerouteGpu(orig_out) => {
+                                        if let Some(tx) = &ttx_r {
+                                            if tx.send(TextMsg { job: m.job, out: orig_out, text_s: m.text_s }).is_err() {
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
                 });
-            });
-            if let Err(e) = r_prep {
-                ctl.fail(e);
+                if let Err(e) = r_prep {
+                    ctl.fail(e);
+                }
             }
+            drop(ptx);
+            drop(ttx_reroute);
             let atx = atx.clone();
-            let exec_fn = af.exec;
+            let exec_batch_fn = af.exec_batch;
+            let item_rows_fn = af.item_rows;
+            let pack_cap = af.pack_cap;
+            let max_items_cap = af.max_items.max(1);
+            let exec_workers = af.exec_workers.max(1);
             let r_exec = spawn(s, "kokoro-ane-exec".into(), hooks, move || {
+                let busy_total = Mutex::new((0.0f64, 0usize, 0.0f64)); // (busy_s, jobs, worker_starved_s)
+                let idle_workers = AtomicUsize::new(exec_workers);
+                let sched_prof = std::env::var_os("KOKORO_ANE_SCHED_PROF").is_some();
+                let mut first_exec_s = 0.0f64;
+                let mut empty_wait_s = 0.0f64;
+                let mut pack_wait_s = 0.0f64;
+                let mut total_rows_run = 0usize;
+                let mut batches_run = 0usize;
+                let early0_pct: usize = std::env::var("KOKORO_ANE_EARLY0_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+                let early1_pct: usize = std::env::var("KOKORO_ANE_EARLY1_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+                let fill_pct: usize = std::env::var("KOKORO_ANE_FILL_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(88);
+                let idle_fill_pct: usize = std::env::var("KOKORO_ANE_IDLE_FILL_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(76);
+                let idle_wait_ms: u64 = std::env::var("KOKORO_ANE_IDLE_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+                if exec_workers >= 2 {
+                    type PackedBatch<P> = (Vec<(usize, P)>, Vec<(usize, f64, usize)>, usize);
+                    let (btx, brx) = sync_channel::<PackedBatch<P>>(2);
+                    let bqueue = Queue { rx: Mutex::new(Some(brx)), consumers: AtomicUsize::new(0) };
+                    let bstarter = bqueue.consumer();
+                    std::thread::scope(|es| {
+                        for ew in 0..exec_workers {
+                            let atx_w = atx.clone();
+                            let bq_ref = &bqueue;
+                            let bconsumer = bq_ref.consumer();
+                            let busy_ref = &busy_total;
+                            let idle_ref = &idle_workers;
+                            let r_w = spawn(es, format!("kokoro-ane-exec-w{ew}"), hooks, move || {
+                                let _bconsumer = bconsumer;
+                                let mut seen = false;
+                                guarded(ctl, "ANE acoustic worker", || loop {
+                                    if ctl.cancelled() {
+                                        return Ok(());
+                                    }
+                                    let tw = Instant::now();
+                                    let msg = match lock(&bq_ref.rx).as_ref() {
+                                        Some(rx) => rx.recv().ok(),
+                                        None => None,
+                                    };
+                                    let wait_dt = tw.elapsed().as_secs_f64();
+                                    let Some((inputs, meta, total_rows)) = msg else { return Ok(()) };
+                                    if seen {
+                                        lock(busy_ref).2 += wait_dt;
+                                    }
+                                    seen = true;
+                                    if ctl.cancelled() {
+                                        return Ok(());
+                                    }
+                                    idle_ref.fetch_sub(1, Ordering::Relaxed);
+                                    let ta = Instant::now();
+                                    let outs = exec_batch_fn(inputs)?;
+                                    let dt = ta.elapsed().as_secs_f64();
+                                    idle_ref.fetch_add(1, Ordering::Relaxed);
+                                    {
+                                        let mut b = lock(busy_ref);
+                                        b.0 += dt;
+                                        b.1 += outs.len();
+                                    }
+                                    {
+                                        let mut t = lock(times);
+                                        let now = secs(Instant::now());
+                                        t.first_audio = Some(t.first_audio.map_or(now, |f| f.min(now)));
+                                    }
+                                    ensure!(
+                                        outs.len() == meta.len(),
+                                        "ANE exec_batch returned {} outputs for {} inputs",
+                                        outs.len(),
+                                        meta.len()
+                                    );
+                                    for ((j_out, out), (j_exp, text_s, r_u)) in outs.into_iter().zip(meta.into_iter()) {
+                                        ensure!(j_out == j_exp, "ANE exec_batch output job id mismatch: got {j_out}, expected {j_exp}");
+                                        let share = dt * (r_u as f64) / (total_rows as f64);
+                                        if atx_w.send(AudioMsg { job: j_out, out, text_s, acoustic_s: share }).is_err() {
+                                            return Ok(());
+                                        }
+                                    }
+                                });
+                            });
+                            if let Err(e) = r_w {
+                                ctl.fail(e);
+                            }
+                        }
+                        drop(bstarter);
+                        guarded(ctl, "ANE acoustic packer", || {
+                            let mut pending: Vec<(usize, P, f64, usize)> = Vec::new();
+                            let mut closed = false;
+                            loop {
+                                if ctl.cancelled() {
+                                    return Ok(());
+                                }
+                                while !closed {
+                                    match prx.try_recv() {
+                                        Ok((job, prep, text_s)) => {
+                                            let rows = item_rows_fn(&prep);
+                                            pending.push((job, prep, text_s, rows));
+                                        }
+                                        Err(TryRecvError::Empty) => break,
+                                        Err(TryRecvError::Disconnected) => {
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let best_ffd_used = |pend: &[(usize, P, f64, usize)]| -> usize {
+                                    if pend.is_empty() { return 0; }
+                                    let mut sizes: Vec<usize> = pend.iter().map(|x| x.3).collect();
+                                    sizes.sort_unstable_by(|a, b| b.cmp(a));
+                                    let mut used = sizes[0];
+                                    let mut cnt = 1usize;
+                                    let max_items = max_items_cap;
+                                    for &sz in &sizes[1..] {
+                                        if cnt < max_items && sz > 0 && used + sz <= pack_cap {
+                                            used += sz;
+                                            cnt += 1;
+                                        }
+                                    }
+                                    used
+                                };
+                                while !closed {
+                                    if pack_cap == 0 && !pending.is_empty() { break; }
+                                    if pack_cap > 0 {
+                                        let fill = best_ffd_used(&pending);
+                                        let target = if pack_cap >= 100 { (pack_cap * fill_pct) / 100 } else { pack_cap.saturating_sub(1).max(1) };
+                                        let max_pend = if pack_cap >= 100 { max_items_cap.max(8) } else { 4 };
+                                        if fill >= target || pending.len() >= max_pend { break; }
+                                        if batches_run == 0 && fill >= (pack_cap * early0_pct) / 100 { break; }
+                                        if batches_run == 1 && fill >= (pack_cap * early1_pct) / 100 { break; }
+                                    }
+                                    let was_empty = pending.is_empty();
+                                    let tw = Instant::now();
+                                    let fill_now = if pack_cap > 0 { best_ffd_used(&pending) } else { 0 };
+                                    let worker_idle = idle_workers.load(Ordering::Relaxed) > 0;
+                                    let use_timeout = !was_empty && pack_cap >= 100 && (
+                                        fill_now >= (pack_cap * 84) / 100
+                                        || (worker_idle && fill_now >= (pack_cap * idle_fill_pct) / 100)
+                                    );
+                                    let wait_ms = if worker_idle && fill_now >= (pack_cap * idle_fill_pct) / 100 { idle_wait_ms } else { 4 };
+                                    if use_timeout {
+                                        match prx.recv_timeout(Duration::from_millis(wait_ms)) {
+                                            Ok((job, prep, text_s)) => {
+                                                pack_wait_s += tw.elapsed().as_secs_f64();
+                                                let rows = item_rows_fn(&prep);
+                                                pending.push((job, prep, text_s, rows));
+                                            }
+                                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                                pack_wait_s += tw.elapsed().as_secs_f64();
+                                                break;
+                                            }
+                                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                                pack_wait_s += tw.elapsed().as_secs_f64();
+                                                closed = true;
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        match prx.recv() {
+                                            Ok((job, prep, text_s)) => {
+                                                let dw = tw.elapsed().as_secs_f64();
+                                                if was_empty { empty_wait_s += dw; } else { pack_wait_s += dw; }
+                                                let rows = item_rows_fn(&prep);
+                                                pending.push((job, prep, text_s, rows));
+                                            }
+                                            Err(_) => {
+                                                let dw = tw.elapsed().as_secs_f64();
+                                                if was_empty { empty_wait_s += dw; } else { pack_wait_s += dw; }
+                                                closed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if pending.is_empty() || ctl.cancelled() { return Ok(()); }
+                                let mut batch: Vec<(usize, P, f64, usize)> = Vec::new();
+                                if pack_cap == 0 {
+                                    batch.push(pending.remove(0));
+                                } else {
+                                    let first_idx = pending.iter().enumerate().max_by_key(|&(_, x)| x.3).map(|(i, _)| i).unwrap();
+                                    let first = pending.remove(first_idx);
+                                    let mut used = first.3;
+                                    batch.push(first);
+                                    let max_items = max_items_cap;
+                                    while used < pack_cap && batch.len() < max_items {
+                                        let rem = pack_cap - used;
+                                        let next_idx = pending.iter().enumerate().filter(|&(_, x)| x.3 > 0 && x.3 <= rem).max_by_key(|&(_, x)| x.3).map(|(i, _)| i);
+                                        let Some(idx) = next_idx else { break };
+                                        let item = pending.remove(idx);
+                                        used += item.3;
+                                        batch.push(item);
+                                    }
+                                }
+                                if batches_run == 0 { first_exec_s = secs(Instant::now()); }
+                                batches_run += 1;
+                                let total_rows: usize = batch.iter().map(|x| x.3).sum::<usize>().max(1);
+                                total_rows_run += total_rows;
+                                let meta: Vec<(usize, f64, usize)> = batch.iter().map(|x| (x.0, x.2, x.3)).collect();
+                                let inputs: Vec<(usize, P)> = batch.into_iter().map(|(j, p, _, _)| (j, p)).collect();
+                                if btx.send((inputs, meta, total_rows)).is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        });
+                        drop(btx);
+                    });
+                } else {
                 let (mut busy, mut jobs) = (0.0, 0);
-                guarded(ctl, "ANE acoustic lane", || loop {
-                    if ctl.cancelled() {
-                        return Ok(());
-                    }
-                    let Ok((job, prepared, text_s)) = prx.recv() else { return Ok(()) };
-                    if ctl.cancelled() {
-                        return Ok(());
-                    }
-                    let ta = Instant::now();
-                    let res = exec_fn(job, prepared);
-                    let dt = ta.elapsed().as_secs_f64();
-                    busy += dt;
-                    jobs += 1;
-                    let out = res?;
-                    {
-                        let mut t = lock(times);
-                        let now = secs(Instant::now());
-                        t.first_audio = Some(t.first_audio.map_or(now, |f| f.min(now)));
-                    }
-                    if atx.send(AudioMsg { job, out, text_s, acoustic_s: dt }).is_err() {
-                        return Ok(());
+                guarded(ctl, "ANE acoustic lane", || {
+                    let mut pending: Vec<(usize, P, f64, usize)> = Vec::new();
+                    let mut closed = false;
+                    loop {
+                        if ctl.cancelled() {
+                            return Ok(());
+                        }
+                        // Drain all immediately ready prepared items.
+                        while !closed {
+                            match prx.try_recv() {
+                                Ok((job, prep, text_s)) => {
+                                    let rows = item_rows_fn(&prep);
+                                    pending.push((job, prep, text_s, rows));
+                                }
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // Fill until an actual FFD pack achieves high fill (>= 92% of pack_cap),
+                        // not merely when sum_rows >= pack_cap (which can emit a 58%-full batch!).
+                        let best_ffd_used = |pend: &[(usize, P, f64, usize)]| -> usize {
+                            if pend.is_empty() {
+                                return 0;
+                            }
+                            let mut sizes: Vec<usize> = pend.iter().map(|x| x.3).collect();
+                            sizes.sort_unstable_by(|a, b| b.cmp(a));
+                            let mut used = sizes[0];
+                            let mut cnt = 1usize;
+                            let max_items = max_items_cap;
+                            for &sz in &sizes[1..] {
+                                if cnt < max_items && sz > 0 && used + sz <= pack_cap {
+                                    used += sz;
+                                    cnt += 1;
+                                }
+                            }
+                            used
+                        };
+                        while !closed {
+                            if pack_cap == 0 && !pending.is_empty() {
+                                break;
+                            }
+                            if pack_cap > 0 {
+                                let fill = best_ffd_used(&pending);
+                                // For folded buckets (pack_cap <= 16), pack as soon as we hit pack_cap (or 6 items);
+                                // for FFT buckets, >= 92% fill or 8 items so prep queue never stalls ANE!
+                                // Avoid blocking ANE in `pack_wait` once a high-fill batch is ready:
+                                // folded `r=6` launches at >= 5/6 rows (83%), `r=10` at >= 9/10,
+                                // and Spectral-ANE `t2400` at >= 86% fill.
+                                let target = if pack_cap >= 100 {
+                                    (pack_cap * 88) / 100
+                                } else {
+                                    pack_cap.saturating_sub(1).max(1)
+                                };
+                                let max_pend = if pack_cap >= 100 { 8 } else { 4 };
+                                if fill >= target || pending.len() >= max_pend {
+                                    break;
+                                }
+                                if batches_run == 0 && fill >= (pack_cap * 3) / 5 {
+                                    break;
+                                }
+                            }
+                            let was_empty = pending.is_empty();
+                            let tw = Instant::now();
+                            // Only apply a short pack-wait timeout once the batch is already well-filled (>= 84%),
+                            // so we don't flush 65%-full batches and inflate total ANE dispatch count!
+                            let fill_now = if pack_cap > 0 { best_ffd_used(&pending) } else { 0 };
+                            let use_timeout = !was_empty && pack_cap >= 100 && fill_now >= (pack_cap * 84) / 100;
+                            if use_timeout {
+                                match prx.recv_timeout(Duration::from_millis(4)) {
+                                    Ok((job, prep, text_s)) => {
+                                        pack_wait_s += tw.elapsed().as_secs_f64();
+                                        let rows = item_rows_fn(&prep);
+                                        pending.push((job, prep, text_s, rows));
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                        pack_wait_s += tw.elapsed().as_secs_f64();
+                                        break;
+                                    }
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        pack_wait_s += tw.elapsed().as_secs_f64();
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                match prx.recv() {
+                                    Ok((job, prep, text_s)) => {
+                                        let dw = tw.elapsed().as_secs_f64();
+                                        if was_empty { empty_wait_s += dw; } else { pack_wait_s += dw; }
+                                        let rows = item_rows_fn(&prep);
+                                        pending.push((job, prep, text_s, rows));
+                                    }
+                                    Err(_) => {
+                                        let dw = tw.elapsed().as_secs_f64();
+                                        if was_empty { empty_wait_s += dw; } else { pack_wait_s += dw; }
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if pending.is_empty() {
+                            return Ok(());
+                        }
+                        if ctl.cancelled() {
+                            return Ok(());
+                        }
+                        // Select a batch via First-Fit Decreasing up to `pack_cap` rows.
+                        let mut batch: Vec<(usize, P, f64, usize)> = Vec::new();
+                        if pack_cap == 0 {
+                            batch.push(pending.remove(0));
+                        } else {
+                            let first_idx = pending
+                                .iter()
+                                .enumerate()
+                                .max_by_key(|&(_, x)| x.3)
+                                .map(|(i, _)| i)
+                                .unwrap();
+                            let first = pending.remove(first_idx);
+                            let mut used = first.3;
+                            batch.push(first);
+                            let max_items = max_items_cap;
+                            while used < pack_cap && batch.len() < max_items {
+                                let rem = pack_cap - used;
+                                let next_idx = pending
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(_, x)| x.3 > 0 && x.3 <= rem)
+                                    .max_by_key(|&(_, x)| x.3)
+                                    .map(|(i, _)| i);
+                                let Some(idx) = next_idx else { break };
+                                let item = pending.remove(idx);
+                                used += item.3;
+                                batch.push(item);
+                            }
+                        }
+                        if batches_run == 0 {
+                            first_exec_s = secs(Instant::now());
+                        }
+                        batches_run += 1;
+                        let total_rows: usize = batch.iter().map(|x| x.3).sum::<usize>().max(1);
+                        total_rows_run += total_rows;
+                        let meta: Vec<(usize, f64, usize)> = batch.iter().map(|x| (x.0, x.2, x.3)).collect();
+                        let inputs: Vec<(usize, P)> = batch.into_iter().map(|(j, p, _, _)| (j, p)).collect();
+                        let ta = Instant::now();
+                        let outs = exec_batch_fn(inputs)?;
+                        let dt = ta.elapsed().as_secs_f64();
+                        busy += dt;
+                        jobs += outs.len();
+                        {
+                            let mut t = lock(times);
+                            let now = secs(Instant::now());
+                            t.first_audio = Some(t.first_audio.map_or(now, |f| f.min(now)));
+                        }
+                        ensure!(
+                            outs.len() == meta.len(),
+                            "ANE exec_batch returned {} outputs for {} inputs",
+                            outs.len(),
+                            meta.len()
+                        );
+                        for ((j_out, out), (j_exp, text_s, r_u)) in outs.into_iter().zip(meta.into_iter()) {
+                            ensure!(j_out == j_exp, "ANE exec_batch output job id mismatch: got {j_out}, expected {j_exp}");
+                            let share = dt * (r_u as f64) / (total_rows as f64);
+                            if atx.send(AudioMsg { job: j_out, out, text_s, acoustic_s: share }).is_err() {
+                                return Ok(());
+                            }
+                        }
                     }
                 });
+                {
+                    let mut b = lock(&busy_total);
+                    b.0 = busy;
+                    b.1 = jobs;
+                }
+                }
+                let (busy, jobs, w_starved) = *lock(&busy_total);
+                let done_s = secs(Instant::now());
+                if sched_prof {
+                    let avg_fill = if batches_run > 0 && pack_cap > 0 {
+                        100.0 * (total_rows_run as f64) / ((batches_run * pack_cap) as f64)
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "[ane-sched] first_exec={first_exec_s:.3}s empty_wait={empty_wait_s:.3}s pack_wait={pack_wait_s:.3}s w_starved={w_starved:.3}s busy={busy:.3}s done={done_s:.3}s batches={batches_run} jobs={jobs} avg_fill={avg_fill:.1}%"
+                    );
+                }
                 let mut t = lock(times);
                 t.ane_busy += busy;
                 t.ane_jobs += jobs;
-                t.ane_done = secs(Instant::now());
+                t.ane_done = done_s;
             });
             if let Err(e) = r_exec {
                 ctl.fail(e);
             }
+        } else {
+            drop(ttx_reroute);
         }
         drop(astarter);
         // The CPU acoustic lane.
@@ -1243,6 +1845,20 @@ pub(crate) fn run_core<O: Send, P: Send, R: Send>(
 
 /// SCHEDULER: the pipelined pass (see the module documentation).
 pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed, opt: &PassOptions) -> Result<PassResult> {
+    run_pass_pipelined_streaming(model, n_lines, feed, opt, None)
+}
+
+/// Pipelined pass with an optional streaming per-line callback `on_line(line_idx, pcm_parts, samples)`.
+/// When `on_line` is `Some`, each line's PCM buffers are handed to the callback as soon as all of
+/// that line's chunks finish and immediately freed (keeping `PassResult::pcm` empty and bounding
+/// memory on long batches).
+pub fn run_pass_pipelined_streaming(
+    model: &Kokoro,
+    n_lines: usize,
+    feed: &mut PhonemeFeed,
+    opt: &PassOptions,
+    mut on_line: Option<&mut dyn FnMut(usize, &[Vec<u8>], usize) -> Result<()>>,
+) -> Result<PassResult> {
     let t0 = Instant::now();
     let so = opt.sched;
     let secs = |t: Instant| t.duration_since(t0).as_secs_f64();
@@ -1258,9 +1874,15 @@ pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed
     let row_len = pack_host.len() / pack_rows.max(1);
     anyhow::ensure!(row_len == 256, "voice {}: expected 256 values per row, got {row_len}", opt.voice.name);
     let mut lines: Vec<LineChunks> = Vec::with_capacity(n_lines);
+    let mut line_ranges: Vec<Range<usize>> = Vec::with_capacity(n_lines);
+    let mut line_left: Vec<usize> = Vec::with_capacity(n_lines);
     let mut jobs: Vec<Job> = vec![];
     for i in 0..n_lines {
         let lc = feed.get(i)?;
+        let start = jobs.len();
+        if on_line.is_some() && lc.phonemes.is_empty() {
+            bail!("line {} produced no speakable phonemes", i + 1);
+        }
         for (ci, p) in lc.phonemes.iter().enumerate() {
             let u = model.prepare(Input::Phonemes(p)).with_context(|| format!("line {}, chunk {}", i + 1, ci + 1))?;
             anyhow::ensure!(u.style_row < pack_rows, "voice {}: style row {} out of range", opt.voice.name, u.style_row);
@@ -1268,6 +1890,8 @@ pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed
             let k = jobs.len();
             jobs.push(Job { line: i, ci, k, cpu: CpuJob { ids: u.ids, ref_s, speed: opt.speed } });
         }
+        line_ranges.push(start..jobs.len());
+        line_left.push(jobs.len() - start);
         lines.push(lc);
     }
     let jobs_ready_s = secs(Instant::now());
@@ -1279,16 +1903,26 @@ pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed
     let throughput_hybrid = std::env::var("KOKORO_THROUGHPUT_HYBRID").is_ok_and(|v| v == "1");
     let cpu_lane = opt.cpu_lane.filter(|_| so.acoustic_cpu_workers > 0);
     let ane_lane = opt.ane_lane;
-    let all_lanes = lanes_for_all(
+    let max_ane_xpre = ane_lane
+        .map(|a| a.buckets.iter().copied().max().unwrap_or(0) * a.engine.core())
+        .unwrap_or(usize::MAX);
+    let max_ane_tokens: usize = if max_ane_xpre < 2000 { (max_ane_xpre * 15) / 100 } else { usize::MAX };
+    let all_lanes = lanes_for_all_capped(
         &weights,
         if cpu_lane.is_some() && !throughput_hybrid { Some(so.acoustic_cpu_ratio) } else { None },
         ane_lane.map(|a| (a.ratio, a.min_tokens, a.bucket_floor)),
+        max_ane_tokens,
     );
     let lanes: Vec<bool> = all_lanes.iter().map(|&l| l == Lane::Cpu).collect();
     let ane_lanes: Vec<bool> = all_lanes.iter().map(|&l| l == Lane::Ane).collect();
     let has_ane_jobs = ane_lane.is_some() && ane_lanes.iter().any(|&b| b);
+    let ane_pack_cap = ane_lane.and_then(|a| a.buckets.iter().copied().max()).unwrap_or(0);
     if has_ane_jobs && so.order == Order::Longest {
-        order = interleave_ane_order(&order, &all_lanes);
+        order = if ane_lane.is_some_and(|a| a.bucket_floor <= 0.0) {
+            interleave_ane_order_packed(&order, &all_lanes)
+        } else {
+            interleave_ane_order(&order, &all_lanes)
+        };
     }
     let batches = ramp_batches(order.len(), so.max_batch);
     let hybrid_eng = if throughput_hybrid {
@@ -1302,6 +1936,11 @@ pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed
     let acoustic = model.shared_acoustic();
     let seed = opt.seed;
     let frames_total = AtomicU64::new(0);
+    let has_gpu_jobs = all_lanes.iter().any(|&l| l == Lane::Gpu);
+    let mut so = so;
+    if !has_gpu_jobs {
+        so.warm_up_frames = 0;
+    }
     let frames = so.warm_up_frames;
     let warm = move || acoustic.warm_up(frames);
     let text = |idx: &[usize]| -> Result<Vec<HostTextOut>> {
@@ -1337,54 +1976,338 @@ pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed
         ensure!(audio.len() == 600 * out.frames, "CPU acoustic lane: {} samples for {} frames", audio.len(), out.frames);
         Ok((audio, out.pred_dur))
     };
-    enum PreparedAne {
-        Ready { xpre: Vec<f32>, har: Vec<f32>, frames: usize, rows: usize, pred_dur: Vec<i32> },
-        Fallback { audio: Vec<f32>, pred_dur: Vec<i32> },
+    enum PreparedPayload {
+        F32 { xpre: Vec<f32>, har: Vec<f32> },
+        F16Activated { xpre: Vec<u16>, har: Vec<u16> },
+        #[allow(dead_code)]
+        F16XpreF32Har { xpre: Vec<u16>, har: Vec<f32> },
+        F16XpreF0GpuHar { xpre: Vec<u16>, f0: Vec<f32>, seed: u64 },
     }
+    struct PreparedAne {
+        payload: PreparedPayload,
+        frames: usize,
+        rows_needed: usize,
+        pred_dur: Vec<i32>,
+    }
+    let exec_workers = if ane_lane.is_some_and(|a| a.engine.is_fft() && a.buckets.len() == 1)
+        && std::env::var("KOKORO_ANE_EXEC_WORKERS").is_ok_and(|v| v == "2")
+    {
+        2
+    } else {
+        1
+    };
+    // Prep strategy:
+    //   - `KOKORO_ANE_PREP_GPU=1`: all prep workers use MLX GPU `prepare_ane_gpu`.
+    //   - `KOKORO_ANE_PREP_GPU=0`: all prep workers use CPU `prepare_ane_st`.
+    //   - `KOKORO_ANE_PREP_GPU=mix` (or default when `exec_workers >= 2 && !has_gpu_jobs`):
+    //     worker 0 runs MLX GPU prep while workers 1..N run CPU `prepare_ane_st`, keeping both
+    //     ANE workers 100% saturated without GPU prep stalling behind 2 concurrent ANE buckets!
+    let prep_gpu_count: usize = match std::env::var("KOKORO_ANE_PREP_GPU").as_deref() {
+        Ok("1") => usize::MAX,
+        Ok("0") => 0,
+        Ok("mix") => 1,
+        Ok(s) => s.parse().unwrap_or(if !has_gpu_jobs { 1 } else { 0 }),
+        _ => if ane_lane.is_some_and(|a| a.engine.frontend_has_f0n()) {
+            0 // 11-block ANE Front v2 + pure NEON source+STFT: 0% GPU, 0% CPU SME!
+        } else if !has_gpu_jobs {
+            if exec_workers >= 2 { 1 } else { usize::MAX }
+        } else {
+            0
+        },
+    };
     let ane_cpu_lane = opt.cpu_lane;
-    let run_ane_prep = |j: usize, out: HostTextOut| -> Result<PreparedAne> {
+    let run_ane_prep = |pw: usize, j: usize, out: HostTextOut| -> Result<AnePrep<PreparedAne, HostTextOut>> {
         let job = &jobs[j];
         let al = ane_lane.context("no ANE lane")?;
-        let eng = ane_cpu_lane.context("ANE lane requires CPU host weights for frontend prep")?.engine()?;
         out.check()?;
-        let shared = out.shared.as_ref().context("ANE acoustic lane: the F0/N BiLSTM output is missing")?;
         let valid_xpre = 2 * out.frames;
-        let bucket = al.engine.bucket_for_in(valid_xpre, &al.buckets).or_else(|| al.engine.bucket_for(valid_xpre));
-        if let Some(rows) = bucket {
-            let (xpre, har) = eng
-                .prepare_ane(shared, &out.asr, out.frames, &job.cpu.ref_s, &chunk_noise(seed, job.k))
-                .with_context(|| format!("line {}, chunk {} (ANE prep)", job.line + 1, job.ci + 1))?;
-            Ok(PreparedAne::Ready { xpre, har, frames: out.frames, rows, pred_dur: out.pred_dur })
+        let max_bucket = al.buckets.iter().copied().max().unwrap_or(0);
+        let fits = al.engine.bucket_for_in(valid_xpre, &al.buckets).is_some()
+            || (max_bucket > 0 && valid_xpre <= max_bucket * al.engine.core());
+        if fits {
+            let use_ane_front_f0n = al.engine.is_fft()
+                && al.engine.frontend_has_f0n()
+                && out.frames <= al.engine.frontend_max_frames()
+                && out.shared.is_some();
+            let use_ane_front_n = al.engine.is_fft()
+                && al.engine.frontend_has_n_only()
+                && out.frames <= al.engine.frontend_max_frames()
+                && out.shared.is_some();
+            let use_ane_front = al.engine.is_fft()
+                && al.engine.has_frontend()
+                && out.frames <= al.engine.frontend_max_frames();
+            let payload = if use_ane_front_f0n && pw >= prep_gpu_count {
+                // 11-block ANE Front v2 -> GPU source+STFT inside cbPrep
+                let shared = out.shared.as_ref().unwrap();
+                let (xpre, f0) = al
+                    .engine
+                    .run_frontend_f0n(&out.asr, shared, &job.cpu.ref_s, out.frames)
+                    .with_context(|| format!("line {}, chunk {} (ANE frontend_f0n)", job.line + 1, job.ci + 1))?;
+                let u_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(job.k as u64);
+                PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed: u_seed }
+            } else if pw < prep_gpu_count {
+                if use_ane_front_n {
+                    // Exact-FP32 GPU f0_only (3 blocks!) + 8-block N-only ANE frontend + Metal GPU source+STFT!
+                    let f0 = acoustic
+                        .prepare_f0_only_batch(&[(&out, &job.cpu.ref_s)])
+                        .with_context(|| format!("line {}, chunk {} (ANE GPU f0_only prep)", job.line + 1, job.ci + 1))?
+                        .pop()
+                        .unwrap();
+                    let shared = out.shared.as_ref().unwrap();
+                    let xpre = al
+                        .engine
+                        .run_frontend_n_only(&out.asr, shared, &f0, &job.cpu.ref_s, out.frames)
+                        .with_context(|| format!("line {}, chunk {} (ANE frontend_n_only)", job.line + 1, job.ci + 1))?;
+                    let u_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(job.k as u64);
+                    PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed: u_seed }
+                } else if use_ane_front {
+                    // Exact-FP32 GPU f0n_only + 5-block ANE frontend + Metal GPU source+STFT in cbPrep!
+                    let mut res = acoustic
+                        .prepare_f0n_only_batch(&[(&out, &job.cpu.ref_s)])
+                        .with_context(|| format!("line {}, chunk {} (ANE GPU f0n prep)", job.line + 1, job.ci + 1))?;
+                    let (f0, n) = res.pop().unwrap();
+                    let xpre = al
+                        .engine
+                        .run_frontend(&out.asr, &f0, &n, &job.cpu.ref_s[..128], out.frames)
+                        .with_context(|| format!("line {}, chunk {} (ANE frontend)", job.line + 1, job.ci + 1))?;
+                    let u_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(job.k as u64);
+                    PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed: u_seed }
+                } else if al.engine.is_fft() {
+                    let noise = chunk_noise(seed, job.k);
+                    let mut res = acoustic
+                        .prepare_ane_gpu_batch_f16(&[(&out, &job.cpu.ref_s, &noise)])
+                        .with_context(|| format!("line {}, chunk {} (ANE GPU f16 prep)", job.line + 1, job.ci + 1))?;
+                    let (xpre, har) = res.pop().unwrap();
+                    PreparedPayload::F16Activated { xpre, har }
+                } else {
+                    let (xpre, har) = acoustic
+                        .prepare_ane_gpu(&out, &job.cpu.ref_s, &chunk_noise(seed, job.k))
+                        .with_context(|| format!("line {}, chunk {} (ANE GPU prep)", job.line + 1, job.ci + 1))?;
+                    PreparedPayload::F32 { xpre, har }
+                }
+            } else {
+                let eng = ane_cpu_lane.context("ANE lane requires CPU host weights for frontend prep")?.engine()?;
+                let shared = out.shared.as_ref().context("ANE acoustic lane: the F0/N BiLSTM output is missing")?;
+                if use_ane_front_n {
+                    // Exact-FP32 CPU f0_only_st (3 blocks — half SME!) + 8-block N-only ANE frontend + Metal GPU source+STFT!
+                    let f0 = eng
+                        .f0_only_st(shared, out.frames, &job.cpu.ref_s)
+                        .with_context(|| format!("line {}, chunk {} (ANE CPU f0_only prep)", job.line + 1, job.ci + 1))?;
+                    let xpre = al
+                        .engine
+                        .run_frontend_n_only(&out.asr, shared, &f0, &job.cpu.ref_s, out.frames)
+                        .with_context(|| format!("line {}, chunk {} (ANE frontend_n_only)", job.line + 1, job.ci + 1))?;
+                    let u_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(job.k as u64);
+                    PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed: u_seed }
+                } else if use_ane_front {
+                    // Exact-FP32 CPU f0n_st + 5-block ANE frontend + Metal GPU source+STFT in cbPrep (0% MLX GPU, 0% CPU source!)
+                    let (f0, n) = eng
+                        .f0n_st(shared, out.frames, &job.cpu.ref_s)
+                        .with_context(|| format!("line {}, chunk {} (ANE CPU f0n prep)", job.line + 1, job.ci + 1))?;
+                    let xpre = al
+                        .engine
+                        .run_frontend(&out.asr, &f0, &n, &job.cpu.ref_s[..128], out.frames)
+                        .with_context(|| format!("line {}, chunk {} (ANE frontend)", job.line + 1, job.ci + 1))?;
+                    let u_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(job.k as u64);
+                    PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed: u_seed }
+                } else {
+                    let (xpre, har) = eng
+                        .prepare_ane_st(shared, &out.asr, out.frames, &job.cpu.ref_s, &chunk_noise(seed, job.k))
+                        .with_context(|| format!("line {}, chunk {} (ANE prep)", job.line + 1, job.ci + 1))?;
+                    PreparedPayload::F32 { xpre, har }
+                }
+            };
+            let rows_needed = al.engine.rows_needed(out.frames);
+            Ok(AnePrep::Ready(PreparedAne { payload, frames: out.frames, rows_needed, pred_dur: out.pred_dur }))
         } else {
-            let audio = acoustic
-                .acoustic_host(&out, &job.cpu.ref_s, &chunk_noise(seed, job.k))
-                .with_context(|| format!("line {}, chunk {} (ANE length fallback)", job.line + 1, job.ci + 1))?;
-            Ok(PreparedAne::Fallback { audio, pred_dur: out.pred_dur })
+            Ok(AnePrep::RerouteGpu(out))
         }
     };
-    let run_ane_exec = |j: usize, prep: PreparedAne| -> Result<(Vec<f32>, Vec<i32>)> {
-        let job = &jobs[j];
-        match prep {
-            PreparedAne::Ready { xpre, har, frames, rows, pred_dur } => {
-                let al = ane_lane.context("no ANE lane")?;
-                let audio = al
-                    .engine
-                    .synthesize_in_bucket(rows, &xpre, frames, &har, &job.cpu.ref_s[..128])
-                    .with_context(|| format!("line {}, chunk {} (ANE r={rows})", job.line + 1, job.ci + 1))?;
-                ensure!(audio.len() == 600 * frames, "ANE acoustic lane: {} samples for {} frames", audio.len(), frames);
-                Ok((audio, pred_dur))
+    let run_ane_prep_batch = |_pw: usize, batch: Vec<(usize, HostTextOut)>| -> Result<Vec<(usize, AnePrep<PreparedAne, HostTextOut>)>> {
+        let al = ane_lane.context("no ANE lane")?;
+        if !al.engine.is_fft() {
+            let mut out = Vec::with_capacity(batch.len());
+            for (j, o) in batch {
+                out.push((j, run_ane_prep(_pw, j, o)?));
             }
-            PreparedAne::Fallback { audio, pred_dur } => Ok((audio, pred_dur)),
+            return Ok(out);
         }
+        let max_bucket = al.buckets.iter().copied().max().unwrap_or(0);
+        let mut results: Vec<Option<(usize, AnePrep<PreparedAne, HostTextOut>)>> = (0..batch.len()).map(|_| None).collect();
+        let mut fit_indices: Vec<usize> = Vec::with_capacity(batch.len());
+        let mut fit_jobs: Vec<(usize, HostTextOut, kokoro_mlx::istftnet::Noise)> = Vec::with_capacity(batch.len());
+        for (idx, (j, out)) in batch.into_iter().enumerate() {
+            out.check()?;
+            let valid_xpre = 2 * out.frames;
+            let fits = al.engine.bucket_for_in(valid_xpre, &al.buckets).is_some()
+                || (max_bucket > 0 && valid_xpre <= max_bucket * al.engine.core());
+            if fits {
+                let noise = chunk_noise(seed, jobs[j].k);
+                fit_indices.push(idx);
+                fit_jobs.push((j, out, noise));
+            } else {
+                results[idx] = Some((j, AnePrep::RerouteGpu(out)));
+            }
+        }
+        if !fit_jobs.is_empty() {
+            let refs: Vec<(&HostTextOut, &[f32], &kokoro_mlx::istftnet::Noise)> = fit_jobs
+                .iter()
+                .map(|(j, out, noise)| (out, jobs[*j].cpu.ref_s.as_slice(), noise))
+                .collect();
+            let all_front_n = al.engine.frontend_has_n_only()
+                && fit_jobs.iter().all(|(_, o, _)| o.frames <= al.engine.frontend_max_frames() && o.shared.is_some());
+            let all_front = al.engine.has_frontend()
+                && fit_jobs.iter().all(|(_, o, _)| o.frames <= al.engine.frontend_max_frames());
+            if all_front_n {
+                let f0_refs: Vec<(&HostTextOut, &[f32])> = fit_jobs
+                    .iter()
+                    .map(|(j, out, _)| (out, jobs[*j].cpu.ref_s.as_slice()))
+                    .collect();
+                let f0s = acoustic.prepare_f0_only_batch(&f0_refs)?;
+                for ((idx, (j, out, _)), f0) in fit_indices.into_iter().zip(fit_jobs.into_iter()).zip(f0s.into_iter()) {
+                    let shared = out.shared.as_ref().unwrap();
+                    let xpre = al.engine.run_frontend_n_only(&out.asr, shared, &f0, &jobs[j].cpu.ref_s, out.frames)?;
+                    let u_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(jobs[j].k as u64);
+                    let rows_needed = al.engine.rows_needed(out.frames);
+                    results[idx] = Some((
+                        j,
+                        AnePrep::Ready(PreparedAne {
+                            payload: PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed: u_seed },
+                            frames: out.frames,
+                            rows_needed,
+                            pred_dur: out.pred_dur,
+                        }),
+                    ));
+                }
+            } else if all_front {
+                let f0n_refs: Vec<(&HostTextOut, &[f32])> = fit_jobs
+                    .iter()
+                    .map(|(j, out, _)| (out, jobs[*j].cpu.ref_s.as_slice()))
+                    .collect();
+                let f0ns = acoustic.prepare_f0n_only_batch(&f0n_refs)?;
+                for ((idx, (j, out, _)), (f0, n)) in fit_indices.into_iter().zip(fit_jobs.into_iter()).zip(f0ns.into_iter()) {
+                    let xpre = al.engine.run_frontend(&out.asr, &f0, &n, &jobs[j].cpu.ref_s[..128], out.frames)?;
+                    let u_seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(jobs[j].k as u64);
+                    let rows_needed = al.engine.rows_needed(out.frames);
+                    results[idx] = Some((
+                        j,
+                        AnePrep::Ready(PreparedAne {
+                            payload: PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed: u_seed },
+                            frames: out.frames,
+                            rows_needed,
+                            pred_dur: out.pred_dur,
+                        }),
+                    ));
+                }
+            } else {
+                let prepped = acoustic.prepare_ane_gpu_batch_f16(&refs)?;
+                for ((idx, (j, out, _)), (xpre, har)) in fit_indices.into_iter().zip(fit_jobs.into_iter()).zip(prepped.into_iter()) {
+                    let rows_needed = al.engine.rows_needed(out.frames);
+                    results[idx] = Some((
+                        j,
+                        AnePrep::Ready(PreparedAne {
+                            payload: PreparedPayload::F16Activated { xpre, har },
+                            frames: out.frames,
+                            rows_needed,
+                            pred_dur: out.pred_dur,
+                        }),
+                    ));
+                }
+            }
+        }
+        Ok(results.into_iter().map(|x| x.unwrap()).collect())
+    };
+    let ane_item_rows = |p: &PreparedAne| -> usize { p.rows_needed };
+    let run_ane_exec_batch = |batch: Vec<(usize, PreparedAne)>| -> Result<Vec<(usize, (Vec<f32>, Vec<i32>))>> {
+        let al = ane_lane.context("no ANE lane")?;
+        let mut total_rows = 0usize;
+        let mut items_meta: Vec<(usize, PreparedPayload, usize, Vec<i32>)> = Vec::with_capacity(batch.len());
+        for (j, p) in batch {
+            total_rows += p.rows_needed;
+            items_meta.push((j, p.payload, p.frames, p.pred_dur));
+        }
+        let n_items = items_meta.len();
+        let bucket = al
+            .buckets
+            .iter()
+            .copied()
+            .filter(|&r| r >= total_rows && al.engine.rows().contains(&r) && n_items <= al.engine.max_utts(r))
+            .min()
+            .with_context(|| format!("no allowed ANE bucket in {:?} holds {total_rows} rows / {n_items} items", al.buckets))?;
+        let lin_src: Option<(Vec<f32>, f32)> = if items_meta.iter().any(|(_, p, _, _)| matches!(p, PreparedPayload::F16XpreF0GpuHar { .. })) {
+            let eng = ane_cpu_lane.context("ANE GPU source requires CPU host weights for l_linear")?.engine()?;
+            let (lw, lb) = eng.source_linear();
+            Some((lw.to_vec(), lb))
+        } else {
+            None
+        };
+        let packed_inputs: Vec<kokoro_mlx::ane::PackedAneInputEx<'_>> = items_meta
+            .iter()
+            .map(|(j, payload, frames, _)| kokoro_mlx::ane::PackedAneInputEx {
+                payload: match payload {
+                    PreparedPayload::F32 { xpre, har } => kokoro_mlx::ane::PackedAnePayload::F32 { xpre_nlc: xpre, har_nlc: har },
+                    PreparedPayload::F16Activated { xpre, har } => kokoro_mlx::ane::PackedAnePayload::F16Activated { xpre_f16: xpre, har_f16: har },
+                    PreparedPayload::F16XpreF32Har { xpre, har } => kokoro_mlx::ane::PackedAnePayload::F16XpreF32Har { xpre_f16: xpre, har_nlc: har },
+                    PreparedPayload::F16XpreF0GpuHar { xpre, f0, seed } => {
+                        let (ref lw, lb) = *lin_src.as_ref().unwrap();
+                        kokoro_mlx::ane::PackedAnePayload::F16XpreF0GpuHar {
+                            xpre_f16: xpre,
+                            f0,
+                            lin_w9: lw,
+                            lin_b: lb,
+                            seed: *seed,
+                        }
+                    }
+                },
+                frames: *frames,
+                style128: &jobs[*j].cpu.ref_s[..128],
+            })
+            .collect();
+        let audios = al
+            .engine
+            .synthesize_packed_ex(bucket, &packed_inputs)
+            .with_context(|| format!("ANE packed batch (r={bucket}, n={})", packed_inputs.len()))?;
+        ensure!(audios.len() == items_meta.len(), "ANE synthesize_packed_ex returned {} audios for {} items", audios.len(), items_meta.len());
+        let mut results = Vec::with_capacity(items_meta.len());
+        for ((j, _, frames, pred_dur), audio) in items_meta.into_iter().zip(audios.into_iter()) {
+            ensure!(audio.len() == 600 * frames, "ANE acoustic lane: {} samples for {} frames", audio.len(), frames);
+            results.push((j, (audio, pred_dur)));
+        }
+        Ok(results)
     };
     let mut slots: Vec<Option<Collected>> = (0..jobs.len()).map(|_| None).collect();
+    let mut streamed_samples: Vec<usize> = vec![0; n_lines];
+    let mut streamed_clipped = 0usize;
+    let mut streamed_text_s = 0.0f64;
+    let mut streamed_acoustic_s = 0.0f64;
     let mut encode = Duration::ZERO;
+    let streaming = on_line.is_some();
     let mut collect = |j: usize, (audio, pred_dur): (Vec<f32>, Vec<i32>), text_s: f64, acoustic_s: f64| -> Result<()> {
+        ensure!(slots[j].is_none(), "collector received duplicate result for job {j}");
         let te = Instant::now();
         let mut pcm = Vec::with_capacity(audio.len() * 2);
         let clipped = wav::encode_pcm16(&audio, &mut pcm).with_context(|| format!("line {}, chunk {}", jobs[j].line + 1, jobs[j].ci + 1))?;
         encode += te.elapsed();
         slots[j] = Some(Collected { pcm, clipped, samples: audio.len(), pred_dur, text_s, acoustic_s });
+        if let Some(cb) = on_line.as_deref_mut() {
+            let line_idx = jobs[j].line;
+            line_left[line_idx] -= 1;
+            if line_left[line_idx] == 0 {
+                let range = line_ranges[line_idx].clone();
+                let mut parts = Vec::with_capacity(range.len());
+                let mut samples = 0usize;
+                for idx in range {
+                    let a = slots[idx].take().with_context(|| format!("line {} missing chunk slot {idx}", line_idx + 1))?;
+                    samples += a.samples;
+                    streamed_clipped += a.clipped;
+                    streamed_text_s += a.text_s;
+                    streamed_acoustic_s += a.acoustic_s;
+                    parts.push(a.pcm);
+                }
+                streamed_samples[line_idx] = samples;
+                cb(line_idx, &parts, samples)?;
+            }
+        }
         Ok(())
     };
     let mut ps = run_core(
@@ -1395,7 +2318,34 @@ pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed
         &text,
         &run_acoustic,
         if cpu_lane.is_some() && !throughput_hybrid { Some(&run_cpu_acoustic) } else { None },
-        if has_ane_jobs { Some(AneLaneFns { prep: &run_ane_prep, exec: &run_ane_exec }) } else { None },
+        if has_ane_jobs {
+            let max_items = ane_lane
+                .map(|a| a.engine.max_utts(ane_pack_cap))
+                .unwrap_or(1)
+                .min(16);
+            let default_prep = if prep_gpu_count == usize::MAX {
+                1
+            } else if prep_gpu_count > 0 && exec_workers >= 2 {
+                3 // 1 GPU prep + 2 CPU prep workers
+            } else if ane_pack_cap >= 100 {
+                4
+            } else {
+                2
+            };
+            Some(AneLaneFns {
+                prep: &run_ane_prep,
+                prep_batch: Some(&run_ane_prep_batch),
+                exec_batch: &run_ane_exec_batch,
+                item_rows: &ane_item_rows,
+                pack_cap: ane_pack_cap,
+                max_items,
+                default_prep,
+                prep_gpu_count,
+                exec_workers,
+            })
+        } else {
+            None
+        },
         &mut collect,
         Hooks::default(),
     )?;
@@ -1410,6 +2360,21 @@ pub fn run_pass_pipelined(model: &Kokoro, n_lines: usize, feed: &mut PhonemeFeed
     }
 
     // 3. Line order: PCM, per-line stats and WAVs, dump records.
+    if streaming {
+        for (i, lc) in lines.iter().enumerate() {
+            r.frontend_cpu += lc.g2p;
+            r.samples += streamed_samples[i];
+            r.chunks += lc.phonemes.len();
+        }
+        r.clipped = streamed_clipped;
+        r.text_side = Duration::from_secs_f64(streamed_text_s);
+        r.acoustic = Duration::from_secs_f64(streamed_acoustic_s);
+        r.encode = encode;
+        ps.collector_encode_s = encode.as_secs_f64();
+        ps.done_s = secs(Instant::now());
+        r.pipeline = Some(ps);
+        return Ok(r);
+    }
     let mut ji = 0;
     for (i, lc) in lines.iter().enumerate() {
         let mut st = LineStat { line: i, chunks: lc.phonemes.len(), g2p_s: lc.g2p.as_secs_f64(), ..Default::default() };
@@ -1519,13 +2484,28 @@ mod tests {
         text_threads: usize,
         /// every third job takes the CPU lane
         cpu_lane: bool,
-        /// every fourth job (not CPU) takes the ANE lane
+        /// every fourth job (not CPU) takes the ANE lane (or every job if `ane_all`)
         ane_lane: bool,
+        ane_all: bool,
+        ane_exec_workers: usize,
         /// fault on this job's ANE prep call
         ane_prep: Option<(usize, Fault)>,
     }
 
-    const OK: Case = Case { warm: Some(Fault::None), text: None, acoustic: None, collect_err_at: None, spawn: None, acoustic_threads: 2, text_threads: 1, cpu_lane: false, ane_lane: false, ane_prep: None };
+    const OK: Case = Case {
+        warm: Some(Fault::None),
+        text: None,
+        acoustic: None,
+        collect_err_at: None,
+        spawn: None,
+        acoustic_threads: 2,
+        text_threads: 1,
+        cpu_lane: false,
+        ane_lane: false,
+        ane_all: false,
+        ane_exec_workers: 1,
+        ane_prep: None,
+    };
 
     fn fault(f: Fault, what: &str) -> Result<()> {
         match f {
@@ -1577,18 +2557,30 @@ mod tests {
             };
             let warm_ref: Option<&(dyn Fn() -> Result<()> + Sync)> = if c.warm.is_some() { Some(&warm) } else { None };
             let lanes: Vec<bool> = (0..n).map(|j| c.cpu_lane && j % 3 == 0).collect();
-            let ane_lanes: Vec<bool> = (0..n).map(|j| c.ane_lane && !lanes[j] && j % 4 == 0).collect();
+            let ane_lanes: Vec<bool> = (0..n).map(|j| c.ane_lane && !lanes[j] && (c.ane_all || j % 4 == 0)).collect();
             let cpu_ref: Option<&(dyn Fn(usize, usize) -> Result<usize> + Sync)> = if c.cpu_lane { Some(&acoustic) } else { None };
-            let ane_prep_fn = |j: usize, o: usize| -> Result<usize> {
+            let ane_prep_fn = |_pw: usize, j: usize, o: usize| -> Result<AnePrep<usize, usize>> {
                 assert_eq!(j, o);
                 if let Some((at, f)) = c.ane_prep {
                     if at == j || at == usize::MAX {
                         fault(f, "ANE prep")?;
                     }
                 }
-                Ok(j)
+                Ok(AnePrep::Ready(j))
             };
-            let ane_fns = if c.ane_lane { Some(AneLaneFns { prep: &ane_prep_fn, exec: &acoustic }) } else { None };
+            let ane_exec_batch = |batch: Vec<(usize, usize)>| -> Result<Vec<(usize, usize)>> {
+                let mut out = Vec::with_capacity(batch.len());
+                for (j, o) in batch {
+                    out.push((j, acoustic(j, o)?));
+                }
+                Ok(out)
+            };
+            let ane_rows_fn = |_: &usize| -> usize { 2 };
+            let ane_fns = if c.ane_lane {
+                Some(AneLaneFns { prep: &ane_prep_fn, prep_batch: None, exec_batch: &ane_exec_batch, item_rows: &ane_rows_fn, pack_cap: 10, max_items: 10, default_prep: 1, prep_gpu_count: 0, exec_workers: c.ane_exec_workers })
+            } else {
+                None
+            };
             let r = run_core::<usize, usize, usize>(
                 &so,
                 Instant::now(),
@@ -1643,6 +2635,22 @@ mod tests {
         err(Case { acoustic: Some((4, Fault::Error)), ..c }, "injected error in acoustic side");
         err(Case { spawn: Some("kokoro-ane-prep"), ..c }, "injected failure");
         err(Case { spawn: Some("kokoro-ane-exec"), ..c }, "injected failure");
+    }
+
+    #[test]
+    fn ane_two_worker_failure_ends_the_pass() {
+        // Route all 40 jobs (8 packed batches of 5) through the 2-worker ANE executor so
+        // the packer exercises backpressure on the 2-slot batch queue.
+        let c = Case { ane_lane: true, ane_all: true, ane_exec_workers: 2, ..OK };
+        let mut got = run(c).unwrap();
+        got.sort();
+        assert_eq!(got, (0..40).collect::<Vec<_>>());
+        err(Case { acoustic: Some((0, Fault::Error)), ..c }, "injected error in acoustic side");
+        err(Case { acoustic: Some((usize::MAX, Fault::Error)), ..c }, "injected error in acoustic side");
+        err(Case { acoustic: Some((0, Fault::Panic)), ..c }, "ANE acoustic worker panicked");
+        err(Case { acoustic: Some((usize::MAX, Fault::Panic)), ..c }, "ANE acoustic worker panicked");
+        err(Case { spawn: Some("kokoro-ane-exec-w0"), ..c }, "spawning kokoro-ane-exec-w0");
+        err(Case { spawn: Some("kokoro-ane-exec-w"), ..c }, "spawning kokoro-ane-exec-w");
     }
 
     #[test]

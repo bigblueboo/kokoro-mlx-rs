@@ -7,43 +7,52 @@
 <style>
 :root {
   color-scheme: light;
-  --bg: #faf9f6; --surface-1: #ffffff; --border: #e4e2dc;
+  --bg: #faf9f6; --surface-1: #ffffff; --surface-2: #f3f1ec; --border: #e4e2dc;
   --text-primary: #191919; --text-secondary: #666666; --grid: #ececec;
-  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #f2a600;
-  --good: #008a17; --target: #8a8a8a;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-4: #9b59b6;
+  --good: #008a17; --target: #8a8a8a; --accent-soft: rgba(37,125,224,0.10);
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --bg: #121212; --surface-1: #191919; --border: #2e2e2e;
+    --bg: #121212; --surface-1: #191919; --surface-2: #222222; --border: #2e2e2e;
     --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #2a2a2a;
-    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-4: #d28e05;
-    --good: #0aac23; --target: #7a7a7a;
+    --series-1: #4da3ff; --series-2: #ff7f45; --series-3: #12c9a2; --series-4: #c280ff;
+    --good: #0aac23; --target: #7a7a7a; --accent-soft: rgba(77,163,255,0.14);
   }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text-primary);
   font: 16px/1.55 Georgia, "Iowan Old Style", "Times New Roman", serif; }
-main { max-width: 860px; margin: 0 auto; padding: 32px 16px 80px; }
+main { max-width: 980px; margin: 0 auto; padding: 32px 18px 80px; }
 h1 { font-size: 30px; line-height: 1.2; margin: 0 0 6px; font-weight: 600; }
-h2 { font-size: 20px; margin: 40px 0 12px; font-weight: 600; }
+h2 { font-size: 20px; margin: 38px 0 12px; font-weight: 600; }
 h3 { font-size: 17px; margin: 0 0 4px; font-weight: 600; }
-.sub, .meta, table, .legend, .tip, .tiles { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; }
-.sub { color: var(--text-secondary); font-size: 14px; margin: 0 0 24px; }
+.sub, .meta, table, .legend, .tip, .tiles, .tabs, .pill { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif; }
+.sub { color: var(--text-secondary); font-size: 14px; margin: 0 0 22px; }
 .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; }
 .tile .k { font-size: 12px; color: var(--text-secondary); }
 .tile .v { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tile .d { font-size: 13px; color: var(--text-secondary); }
+.tile .d.hit { color: var(--good); font-weight: 600; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.tab { border: 1px solid var(--border); background: var(--surface-2); color: var(--text-primary);
+  border-radius: 999px; padding: 6px 13px; font-size: 13px; font-weight: 500; cursor: pointer; }
+.tab.active { background: var(--series-1); border-color: var(--series-1); color: #fff; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13px; color: var(--text-secondary); margin-bottom: 8px; }
 .legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
 .chartwrap { position: relative; }
 svg { display: block; width: 100%; height: auto; }
-svg text { font: 12px -apple-system, "Helvetica Neue", Arial, sans-serif; fill: var(--text-secondary); }
+svg text { font: 11.5px -apple-system, "Helvetica Neue", Arial, sans-serif; fill: var(--text-secondary); }
+svg text.anno-title { font-weight: 650; fill: var(--text-primary); font-size: 11px; }
+svg text.anno-val { font-weight: 700; font-size: 11px; }
+svg text.anno-sub { font-size: 10px; fill: var(--text-secondary); }
 .tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
-  border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,.12); display: none; min-width: 190px; }
+  border-radius: 8px; padding: 9px 11px; font-size: 12px; box-shadow: 0 3px 14px rgba(0,0,0,.16); display: none; min-width: 220px; max-width: 310px; z-index: 10; }
 .tip b { display: block; margin-bottom: 4px; color: var(--text-primary); }
-.tip div { display: flex; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.tip .inn { color: var(--text-primary); margin: 4px 0 6px; line-height: 1.35; }
+.tip div.row { display: flex; justify-content: space-between; gap: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
@@ -59,15 +68,29 @@ code { font-size: 13px; }
 </head>
 <body>
 <main>
-<h1>Kokoro in Rust on MLX — optimisation journal</h1>
+<h1>Kokoro in Rust on MLX &amp; ANE — optimisation journal</h1>
 <p class="sub" id="sub">Loading…</p>
 <div class="tiles" id="tiles"></div>
+
+<h2>Performance Over Time — Annotated by Innovation</h2>
+<div class="card">
+  <div class="tabs" id="mTabs">
+    <button class="tab active" data-mode="throughput">31-Min Corpus Throughput (× Realtime ↑)</button>
+    <button class="tab" data-mode="acoustic">Long Utterance c7_25s (× Realtime ↑)</button>
+    <button class="tab" data-mode="latency">Short-Sentence Latency (ms ↓)</button>
+  </div>
+  <div class="chartwrap">
+    <svg id="annoChart" viewBox="0 0 940 430" role="img" aria-label="Performance over time annotated by enabling innovation"></svg>
+    <div class="tip" id="annoTip"></div>
+  </div>
+  <p class="sub" id="annoNote" style="margin:8px 0 0"></p>
+</div>
 
 <h2>Time relative to the True Performance Baseline</h2>
 <div class="card">
   <div class="legend" id="legend"></div>
-  <div class="chartwrap"><svg id="chart" viewBox="0 0 820 340" role="img" aria-label="Benchmark time as a percentage of the baseline, per checkpoint"></svg><div class="tip" id="tip"></div></div>
-  <p class="sub" style="margin:8px 0 0">Each line is one benchmark's time as a percentage of its baseline (lower is faster). The dashed line is the 2× goal (50%). Exact values are in the table below.</p>
+  <div class="chartwrap"><svg id="chart" viewBox="0 0 900 340" role="img" aria-label="Benchmark time as a percentage of the baseline, per checkpoint"></svg><div class="tip" id="tip"></div></div>
+  <p class="sub" style="margin:8px 0 0">Each line is one benchmark's time as a percentage of its True Performance Baseline (lower is faster). The dashed line is the 2× goal (50%). Exact values are in the table below.</p>
 </div>
 
 <h2>All benchmarks</h2>
@@ -81,31 +104,168 @@ fetch('data.json?' + Date.now()).then(r => r.json()).then(render);
 const SVGNS = 'http://www.w3.org/2000/svg';
 function el(n, a, t) { const e = document.createElementNS(SVGNS, n); for (const k in a) e.setAttribute(k, a[k]); if (t != null) e.textContent = t; return e; }
 function fmt(v, unit) { return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + unit; }
+
+function renderAnno(d, mode) {
+  const svg = document.getElementById('annoChart');
+  svg.innerHTML = '';
+  const tip = document.getElementById('annoTip');
+  const note = document.getElementById('annoNote');
+  const all = d.milestones || [];
+  const cfg = {
+    throughput: {
+      key: 'rtf_corpus', color: 'var(--series-1)', fill: 'var(--accent-soft)',
+      unit: '× RT', higher: true, goal: 314.6, goalLabel: '2× Rust baseline (315× RT · 5.94 s)',
+      baseRef: 157.3, baseLabel: 'True Rust baseline (157× RT · 11.87 s)',
+      note: '31.1-minute Alice corpus (1,867 s audio, 44.8M samples) on M4 Pro. Higher × Realtime is faster. Hover any milestone for exact seconds and full details.'
+    },
+    acoustic: {
+      key: 'rtf_c7', color: 'var(--series-3)', fill: 'rgba(0,184,148,0.12)',
+      unit: '× RT', higher: true, goal: 335.4, goalLabel: '2× Rust baseline (335× RT · 80.3 ms)',
+      baseRef: 167.7, baseLabel: 'True Rust baseline (168× RT · 160.6 ms)',
+      note: 'Single long utterance c7_25s (26.93 s audio) acoustic synthesis. Higher × Realtime is faster. Spectral-ANE FFT-64 runs at 51.8–53.4 dB SNR.'
+    },
+    latency: {
+      key: 'lat_ms', color: 'var(--series-2)', fill: 'rgba(244,114,48,0.12)',
+      unit: 'ms', higher: false, goal: 20.8, goalLabel: '2× Rust baseline (20.8 ms)',
+      baseRef: 41.5, baseLabel: 'True Rust baseline (41.5 ms)',
+      note: 'Model-resident short-sentence median latency (150-sentence corpus). Lower ms is faster.'
+    }
+  }[mode];
+  note.textContent = cfg.note;
+
+  const pts = all.filter(m => m[cfg.key] != null);
+  if (!pts.length) return;
+  const W = 940, H = 430, L = 60, R = 36, T = 44, B = 68;
+  const n = pts.length;
+  const xs = i => n === 1 ? L + (W - L - R) / 2 : L + (W - L - R) * i / (n - 1);
+  const vals = pts.map(p => p[cfg.key]);
+  let vmin = 0, vmax = Math.max(...vals, cfg.goal || 0, cfg.baseRef || 0) * 1.18;
+  if (!cfg.higher) {
+    vmin = 0;
+    vmax = Math.max(...vals) * 1.14;
+  }
+  const step = vmax > 350 ? 100 : vmax > 180 ? 50 : vmax > 80 ? 20 : 10;
+  vmax = Math.ceil(vmax / step) * step;
+  const ys = v => T + (H - T - B) * (vmax - v) / (vmax - vmin);
+
+  // grid
+  for (let v = vmin; v <= vmax; v += step) {
+    svg.appendChild(el('line', { x1: L, x2: W - R, y1: ys(v), y2: ys(v), stroke: 'var(--grid)', 'stroke-width': 1 }));
+    svg.appendChild(el('text', { x: L - 8, y: ys(v) + 4, 'text-anchor': 'end' }, v + (cfg.unit === 'ms' ? ' ms' : '×')));
+  }
+  // baseline & goal lines
+  if (cfg.baseRef != null && cfg.baseRef <= vmax) {
+    svg.appendChild(el('line', { x1: L, x2: W - R, y1: ys(cfg.baseRef), y2: ys(cfg.baseRef), stroke: 'var(--border)', 'stroke-width': 1.2, 'stroke-dasharray': '3 3' }));
+    svg.appendChild(el('text', { x: W - R, y: ys(cfg.baseRef) - 5, 'text-anchor': 'end', fill: 'var(--text-secondary)' }, cfg.baseLabel));
+  }
+  if (cfg.goal != null && cfg.goal <= vmax) {
+    svg.appendChild(el('line', { x1: L, x2: W - R, y1: ys(cfg.goal), y2: ys(cfg.goal), stroke: 'var(--good)', 'stroke-width': 1.5, 'stroke-dasharray': '6 4' }));
+    svg.appendChild(el('text', { x: L + 6, y: ys(cfg.goal) - 6, 'text-anchor': 'start', fill: 'var(--good)' }, cfg.goalLabel));
+  }
+
+  // area + polyline
+  const lineD = pts.map((p, i) => (i ? 'L' : 'M') + xs(i).toFixed(1) + ' ' + ys(p[cfg.key]).toFixed(1)).join(' ');
+  const areaD = lineD + ` L${xs(n - 1).toFixed(1)} ${ys(vmin).toFixed(1)} L${xs(0).toFixed(1)} ${ys(vmin).toFixed(1)} Z`;
+  svg.appendChild(el('path', { d: areaD, fill: cfg.fill }));
+  svg.appendChild(el('path', { d: lineD, fill: 'none', stroke: cfg.color, 'stroke-width': 2.8, 'stroke-linejoin': 'round' }));
+
+  // x-axis ticks & staggered callout annotations
+  pts.forEach((p, i) => {
+    const x = xs(i), y = ys(p[cfg.key]);
+    svg.appendChild(el('circle', { cx: x, cy: y, r: 5, fill: cfg.color, stroke: 'var(--surface-1)', 'stroke-width': 2 }));
+
+    // X label
+    const anchor = i === 0 ? 'start' : i === n - 1 ? 'end' : 'middle';
+    const xLbl = el('text', { x, y: H - B + 18, 'text-anchor': anchor }, p.short);
+    svg.appendChild(xLbl);
+    if (p.era) {
+      svg.appendChild(el('text', { x, y: H - B + 32, 'text-anchor': anchor, class: 'anno-sub' }, p.era));
+    }
+
+    // Callout annotation (alternate above/below or staggered heights to avoid overlap)
+    if (p.callout) {
+      const above = (p.side ? p.side === 'up' : (i % 2 === 0));
+      const dy = p.dy != null ? p.dy : (above ? -34 - (i % 3) * 14 : 26 + (i % 2) * 16);
+      let ly = y + dy;
+      ly = Math.max(T + 14, Math.min(H - B - 16, ly));
+      const lx = Math.max(L + 4, Math.min(W - R - 4, x + (p.dx || 0)));
+      const ca = i === 0 ? 'start' : i === n - 1 ? 'end' : (p.align || 'middle');
+      svg.appendChild(el('line', { x1: x, y1: y + (ly < y ? -6 : 6), x2: lx, y2: ly + (ly < y ? 12 : -11), stroke: 'var(--border)', 'stroke-width': 1 }));
+      const vStr = cfg.unit === 'ms' ? `${p[cfg.key].toFixed(1)} ms` : `${Math.round(p[cfg.key])}× RT`;
+      svg.appendChild(el('text', { x: lx, y: ly, 'text-anchor': ca, class: 'anno-val', fill: cfg.color }, vStr));
+      svg.appendChild(el('text', { x: lx, y: ly + 12, 'text-anchor': ca, class: 'anno-title' }, p.callout));
+    }
+  });
+
+  // interactive crosshair + tooltip
+  const cross = el('line', { y1: T, y2: H - B, stroke: 'var(--text-secondary)', 'stroke-width': 1, 'stroke-dasharray': '2 2', visibility: 'hidden' });
+  svg.appendChild(cross);
+  svg.onpointermove = e => {
+    const r = svg.getBoundingClientRect(), mx = (e.clientX - r.left) * W / r.width;
+    let bi = 0;
+    pts.forEach((p, i) => { if (Math.abs(xs(i) - mx) < Math.abs(xs(bi) - mx)) bi = i; });
+    const p = pts[bi];
+    cross.setAttribute('x1', xs(bi)); cross.setAttribute('x2', xs(bi)); cross.setAttribute('visibility', 'visible');
+    const rows = [
+      p.rtf_corpus != null ? `<div class="row"><span>Corpus throughput</span><span><b>${p.rtf_corpus.toFixed(0)}× RT</b> (${p.corpus_s})</span></div>` : '',
+      p.rtf_c7 != null ? `<div class="row"><span>c7_25s (26.9 s clip)</span><span><b>${p.rtf_c7.toFixed(0)}× RT</b> (${p.c7_ms} ms)</span></div>` : '',
+      p.lat_ms != null ? `<div class="row"><span>Short latency</span><span><b>${p.lat_ms.toFixed(1)} ms</b></span></div>` : ''
+    ].join('');
+    tip.innerHTML = `<b>${p.label}</b><div class="inn">${p.innovation}</div>${rows}`;
+    tip.style.display = 'block';
+    const px = xs(bi) * r.width / W;
+    tip.style.left = Math.min(Math.max(6, px + 14), r.width - 270) + 'px';
+    tip.style.top = '10px';
+  };
+  svg.onpointerleave = () => { tip.style.display = 'none'; cross.setAttribute('visibility', 'hidden'); };
+}
+
 function render(d) {
   document.getElementById('sub').textContent = d.subtitle + ' · updated ' + d.updated;
   const cps = d.checkpoints, last = cps[cps.length - 1], base = cps[0];
   // tiles
   const tiles = document.getElementById('tiles');
   d.benches.filter(b => b.headline).forEach(b => {
-    const v = last.values[b.key], b0 = base.values[b.key];
+    let v = last.values[b.key];
+    for (let i = cps.length - 1; v == null && i >= 0; i--) v = cps[i].values[b.key];
+    const b0 = base.values[b.key];
+    const sp = b0 / v;
     const t = document.createElement('div'); t.className = 'card tile';
-    t.innerHTML = `<div class="k">${b.name}</div><div class="v">${fmt(v, b.unit)}</div><div class="d">${(b0 / v).toFixed(2)}× vs baseline ${fmt(b0, b.unit)} · goal ${fmt(b0 / 2, b.unit)}</div>`;
+    t.innerHTML = `<div class="k">${b.name}</div><div class="v">${fmt(v, b.unit)}</div><div class="d ${sp >= 2.0 ? 'hit' : ''}">${sp.toFixed(2)}× vs baseline ${fmt(b0, b.unit)} · goal ${fmt(b0 / 2, b.unit)}</div>`;
     tiles.appendChild(t);
   });
-  // chart
+
+  // annotated chart + tabs
+  let curMode = 'throughput';
+  renderAnno(d, curMode);
+  document.querySelectorAll('#mTabs .tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#mTabs .tab').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      curMode = btn.dataset.mode;
+      renderAnno(d, curMode);
+    });
+  });
+
+  // baseline-relative chart
   const series = d.benches.filter(b => b.chart);
   const colors = ['var(--series-1)', 'var(--series-2)', 'var(--series-3)', 'var(--series-4)'];
   const lg = document.getElementById('legend');
   series.forEach((s, i) => { const sp = document.createElement('span'); sp.innerHTML = `<i style="background:${colors[i]}"></i>${s.name}`; lg.appendChild(sp); });
   const tg = document.createElement('span'); tg.innerHTML = `<i style="background:var(--target)"></i>2× goal`; lg.appendChild(tg);
-  const svg = document.getElementById('chart'), W = 820, H = 340, L = 44, R = 20, T = 12, B = 46;
+  const svg = document.getElementById('chart'), W = 900, H = 340, L = 44, R = 20, T = 12, B = 52;
   const n = cps.length, xs = i => n === 1 ? L + (W - L - R) / 2 : L + (W - L - R) * i / (n - 1);
   const pct = (s, c) => c.values[s.key] == null ? null : 100 * c.values[s.key] / base.values[s.key];
   let lo = 40; series.forEach(s => cps.forEach(c => { const p = pct(s, c); if (p != null) lo = Math.min(lo, Math.floor(p / 10) * 10 - 10); })); lo = Math.max(0, lo);
   const hi = 110, ys = p => T + (H - T - B) * (hi - p) / (hi - lo);
   for (let p = lo; p <= hi; p += 10) { svg.appendChild(el('line', { x1: L, x2: W - R, y1: ys(p), y2: ys(p), stroke: 'var(--grid)', 'stroke-width': 1 })); svg.appendChild(el('text', { x: L - 8, y: ys(p) + 4, 'text-anchor': 'end' }, p + '%')); }
   svg.appendChild(el('line', { x1: L, x2: W - R, y1: ys(50), y2: ys(50), stroke: 'var(--target)', 'stroke-width': 1.5, 'stroke-dasharray': '5 4' }));
-  cps.forEach((c, i) => { const a = n > 1 && i === 0 ? 'start' : n > 1 && i === n - 1 ? 'end' : 'middle'; svg.appendChild(el('text', { x: xs(i), y: H - B + 18, 'text-anchor': a }, c.label)); svg.appendChild(el('text', { x: xs(i), y: H - B + 33, 'text-anchor': a }, c.time)); });
+  cps.forEach((c, i) => {
+    const a = n > 1 && i === 0 ? 'start' : n > 1 && i === n - 1 ? 'end' : 'middle';
+    const shortLbl = c.label.length > 14 ? c.label.slice(0, 13) + '…' : c.label;
+    svg.appendChild(el('text', { x: xs(i), y: H - B + 18, 'text-anchor': a }, shortLbl));
+    svg.appendChild(el('text', { x: xs(i), y: H - B + 33, 'text-anchor': a }, c.time));
+  });
   series.forEach((s, si) => {
     const pts = cps.map((c, i) => [xs(i), pct(s, c)]).filter(p => p[1] != null);
     if (pts.length > 1) svg.appendChild(el('path', { d: pts.map((p, i) => (i ? 'L' : 'M') + p[0] + ' ' + ys(p[1])).join(' '), fill: 'none', stroke: colors[si], 'stroke-width': 2, 'stroke-linejoin': 'round' }));
@@ -117,9 +277,9 @@ function render(d) {
     const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width;
     let bi = 0; cps.forEach((c, i) => { if (Math.abs(xs(i) - x) < Math.abs(xs(bi) - x)) bi = i; });
     cross.setAttribute('x1', xs(bi)); cross.setAttribute('x2', xs(bi)); cross.setAttribute('visibility', 'visible');
-    tip.innerHTML = `<b>${cps[bi].label}</b>` + series.map((s, i) => { const v = cps[bi].values[s.key]; return v == null ? '' : `<div><span><i style="display:inline-block;width:8px;height:8px;border-radius:4px;background:${colors[i]};margin-right:6px"></i>${s.name}</span><span>${fmt(v, s.unit)} · ${pct(s, cps[bi]).toFixed(0)}%</span></div>`; }).join('');
+    tip.innerHTML = `<b>${cps[bi].label}</b>` + series.map((s, i) => { const v = cps[bi].values[s.key]; return v == null ? '' : `<div class="row"><span><i style="display:inline-block;width:8px;height:8px;border-radius:4px;background:${colors[i]};margin-right:6px"></i>${s.name}</span><span>${fmt(v, s.unit)} · ${pct(s, cps[bi]).toFixed(0)}%</span></div>`; }).join('');
     tip.style.display = 'block';
-    const px = xs(bi) * r.width / W; tip.style.left = Math.min(Math.max(0, px + 12), r.width - 210) + 'px'; tip.style.top = '8px';
+    const px = xs(bi) * r.width / W; tip.style.left = Math.min(Math.max(0, px + 12), r.width - 220) + 'px'; tip.style.top = '8px';
   });
   svg.addEventListener('pointerleave', () => { tip.style.display = 'none'; cross.setAttribute('visibility', 'hidden'); });
   // table

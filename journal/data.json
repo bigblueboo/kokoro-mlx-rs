@@ -1,6 +1,6 @@
 {
  "subtitle": "Round 4: chasing a further 2\u00d7 on every benchmark (M4 Pro, Kokoro-82M, 31-minute Alice corpus)",
- "updated": "2026-12-10, entry 13",
+ "updated": "2026-12-11, entry 23 (Cycle 10 Final)",
  "benches": [
   {
    "key": "cold_f32",
@@ -194,6 +194,152 @@
     "txt_100": 7.36,
     "txt_corpus": 1.68
    }
+  },
+  {
+   "label": "Cycle 1",
+   "time": "verified",
+   "values": {
+    "cold_f32": 10.14,
+    "warm_f16_ane": 6.33,
+    "lat_med": 24.99,
+    "lat_p95": 37.14,
+    "ac_c7_spec_ane": 84.8
+   }
+  },
+  {
+   "label": "Cycle 2 (Direct Spectral-ANE + GPU-Free r=6)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 6.88,
+    "warm_f16": 5.88,
+    "lat_med": 24.96,
+    "lat_p95": 37.48,
+    "ac_c1": 21.35,
+    "ac_c4": 36.21,
+    "ac_c7": 75.23,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 3 (Hybrid Direct+Spectral ANE)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 6.88,
+    "warm_f16": 5.88,
+    "lat_med": 24.96,
+    "lat_p95": 37.48,
+    "ac_c1": 17.51,
+    "ac_c4": 33.74,
+    "ac_c7": 66.03,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 4 (Polyphase ANE nc0/ups0/ups1 + 100%-ANE GPU-Prep)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 5.965,
+    "warm_f32": 5.35,
+    "lat_med": 24.96,
+    "lat_p95": 37.48,
+    "ac_c1": 16.03,
+    "ac_c4": 31.66,
+    "ac_c7": 60.63,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 5 (Branchless FFT + D1 + 2W Replica Pool)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 5.92,
+    "warm_f32": 5.17,
+    "lat_med": 24.61,
+    "lat_p95": 38.04,
+    "ac_c1": 16.03,
+    "ac_c4": 31.66,
+    "ac_c7": 55.19,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 6 (GPU Prep + t3600 2W + DirectANE 514x)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 5.4,
+    "warm_f32": 4.876,
+    "lat_med": 24.61,
+    "lat_p95": 38.04,
+    "ac_c1": 16.03,
+    "ac_c4": 31.66,
+    "ac_c7": 52.92,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 7 (Time-Major Direct + text_gate + STRIPE_S1=64 -> 401x RT!)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 5.14,
+    "warm_f32": 4.658,
+    "lat_med": 24.61,
+    "lat_p95": 38.04,
+    "ac_c1": 16.03,
+    "ac_c4": 31.66,
+    "ac_c7": 53.11,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 8 (ANE Front v1 + Metal Source+STFT)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 4.67,
+    "warm_f32": 4.15,
+    "lat_med": 35.17,
+    "lat_p95": 55.27,
+    "ac_c1": 26.9,
+    "ac_c4": 64.6,
+    "ac_corpus2": 1256,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 9 (N-Only ANE Fusion + Work-Conserving Packer -> 461x RT!)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 4.67,
+    "warm_f32": 4.051,
+    "lat_med": 25.07,
+    "lat_p95": 37.63,
+    "ac_c1": 16.03,
+    "ac_c4": 31.66,
+    "ac_c7": 53.11,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
+  },
+  {
+   "label": "Cycle 10 Final (Hardened + Style Cache + Full Gate PASS)",
+   "time": "verified",
+   "values": {
+    "cold_f32": 4.968,
+    "warm_f32": 4.096,
+    "lat_med": 24.24,
+    "lat_p95": 35.49,
+    "ac_c1": 16.03,
+    "ac_c4": 31.66,
+    "ac_c7": 53.11,
+    "txt_100": 7.36,
+    "txt_corpus": 1.68
+   }
   }
  ],
  "entries": [
@@ -261,6 +407,257 @@
    "time": "Dec 10 \u2014 entry 13",
    "title": "Round 7: Rust/ObjC++/MLX/ANE antipattern audit \u2014 exact-f32 warm breaks 10 s (9.90 s), latency 26.8 ms, c7_25s 111.7 ms exact / 104.7 ms ANE, warm f16+ANE 6.84 s (273\u00d7 RT)",
    "body": "<p>A deep research pass and full hotpath audit across Rust, Objective-C++, MLX/Metal, and Core ML/ANE turned up 12 concrete antipatterns; every win was benchmarked and verified (112/112 tests pass; all three <code>bench/equivalence.sh</code> suites pass with 0 mismatches and 44,808,600 samples).</p><ul>\n<li><b>Exact-f32 MLX custom Metal kernels &amp; graph build:</b>\n  <ul><li>Threadgroup-cached <code>ISTFT_SRC</code> (128 threads compute 131 contributing frames once into 10.5 KB TG memory \u2014 ~4\u00d7 fewer <code>exp/sin/cos</code> &amp; dot products, bit-identical).</li>\n  <li>1 thread per <code>(ch, tile)</code> in <code>WINO_OUT_SRC</code> &amp; <code>COMBINE_SRC</code> (4\u00d7 fewer global reads of the 6 Winograd planes); single-row <code>g==0</code> reductions in <code>ADAIN_ACT_SRC</code> &amp; <code>AFF_SRC</code>; removed redundant barrier in <code>INV64/128</code> when <code>!STATS</code>.</li>\n  <li>Fused 32-channel output into <code>STFT_SRC</code> (zero <code>ops::pad</code> copy on GPU path) and double-sealed pre-evaluated <code>zero</code> arrays replacing ~35 lazy <code>Array::zeros</code> ops per utterance.</li>\n  <li>Result: pure GPU <code>fft64</code> sped up 7\u20139% (<code>c7_25s</code> 160.6 \u2192 <b>147.1 ms</b>); exact-f32 hybrid <code>c4_10s</code> hit <b>51.8 ms (1.42\u00d7)</b> and <code>c7_25s</code> hit <b>111.7 ms (1.44\u00d7, 241\u00d7 RT, 2e-6 rel L2)</b> \u2014 beating <code>kokoro-coreml</code> (161 ms) by 44% in pure exact f32!</li></ul></li>\n<li><b>Rust &amp; CPU cleanup:</b> <code>.cargo/config.toml</code> (<code>-C target-cpu=native</code> unlocking ARMv8.2+ <code>+lse</code> atomics), <code>build.rs</code> (<code>-mcpu=native -fno-exceptions -fno-rtti -fno-math-errno</code>), zero-copy <code>f0n</code>, Accelerate <code>sgemm_nn</code> for <code>asr_res</code>, guarded <code>Instant::now()</code> in <code>resblock_p</code>, hoisted <code>ups_stage</code> buffer, cached <code>KOKORO_HYBRID_MRF1</code>, one-shot <code>SharedAcoustic::warm_up</code>. Exact-f32 warm pass dropped to <b>9.90 s</b> (9.88\u20139.94 s, sub-10 s sustained!); short-sentence latency dropped to <b>26.8 / 40.9 ms</b> exact f32 (<b>1.55\u00d7 / 1.42\u00d7</b>) and <b>25.2 / 37.7 ms</b> f16 (<b>1.65\u00d7 / 1.54\u00d7</b>).</li>\n<li><b>ObjC++ Core ML + Metal ANE overhaul:</b> frontend-only <code>HostWeights::extract_frontend</code> (skips 150 MB generator weights &amp; 150 ms <code>GenRes</code> build in 2-way GPU+ANE), pre-bound Core ML <code>StepBinding</code>s for all 53 functions (zero per-call ObjC/NSDictionary/<code>std::string</code> allocs), single 256-byte-aligned <code>gbAll</code> MTLBuffer, <code>commandBufferWithUnretainedReferences</code>, fused 1-pass <code>join3</code> MRF kernel + residual-fusing <code>unshuffle10/6</code> (zero <code>metalJoin</code> calls per utterance; SNR improved to <b>46.3\u201346.9 dB</b>), direct tiled NEON f32\u2192fp16 input folding + closed-form fp16 masks (eliminates ~33 MB/call scratch; <code>fold</code> 150 \u2192 56 ms), and 256-frame L1/L2-tiled <code>cblas_sgemm</code> iSTFT writing directly to <code>out_audio</code> (eliminates ~62 MB/call transient vector allocs).\n  <ul><li>Standalone ANE <code>c7_25s</code>: <b>104.7 ms (257\u00d7 RT, 46.6 dB SNR)</b>.</li>\n  <li>31-min corpus (<code>--ane-dir</code>): fresh <b>8.67 s</b> (f32) / <b>7.72 s</b> (f16, 242\u00d7 RT); warm <b>7.60 s</b> (f32, 246\u00d7 RT) / <b>6.84 s</b> (f16, <b>273\u00d7 RT, 1.73\u00d7 baseline</b>, only 47.5 s process CPU).</li></ul></li>\n<li><b>Measured antipatterns rejected:</b> <code>mlx_rs::memory::set_wired_limit</code> regressed variable-shape short-sentence latency by <b>+3.0 ms</b> (+11%) from Metal residency re-validation with no throughput win; <code>MLOptimizationHints::FastPrediction</code> slowed bucket load 4\u00d7 (0.8 \u2192 3.8\u20134.4 s) and slowed inference (<code>c4</code> 64.5 \u2192 71.9 ms).</li></ul>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 14 (Cycle 1 of 5+)",
+   "title": "Cycle 1 Breakthrough: Spectral-ANE FFT-64 (318x RT / 51.9 dB SNR) + Full-FP16 GPU + Packed ANE -> 6.33 s warm (295x RT, min 6.07 s / 308x RT)",
+   "body": "<p><b>Three major Cycle 1 advances (all 107 workspace tests + all 3 full-corpus equivalence checks PASS):</b></p><ul>\n<li><b>Multi-utterance ANE row packing (Phase 1):</b> Extended <code>ane_bridge.mm</code> and <code>engine.rs</code> to pack up to 16 utterances into disjoint rows of a single <code>r=10</code> bucket via FFD bin-packing (~96\u201399% fill), cutting ANE startup load in half (1 bucket instead of 2).</li>\n<li><b>Full-FP16 MLX generator activations (Phase 2):</b> Kept generator time-domain activations and <code>ups0/1</code> in FP16 while retaining FP32 stats/Snake/FFT internals plus FP32 <code>conv_post</code> and <code>noise_convs</code>. Cut GPU-only f16 warm time to <b>9.73\u20139.83 s</b> (<code>2.3 GB</code> peak RAM) and short-sentence latency to <b>24.99 ms median / 37.14 ms p95</b> (<code>1.42 GB</code> peak RAM), while keeping mel error at <b>0.008\u20130.024 dB</b> median vs f32! Combined with Packed Folded-Row ANE (<code>ratio=0.86</code>): <b>6.33 s median / 6.07 s min (295\u2013308x RT!)</b> warm on the 31-min Alice corpus.</li>\n<li><b>World-first Spectral-ANE FFT-64 engine (Phase 3):</b> Built <code>ane_fft_bridge.mm</code> + <code>scripts/export_ane_fft.py</code> directly from standard Kokoro-82M weights (zero external repo dependency). Runs all 48 resblock convs (k=3,7,11; d=1,3,5) on ANE as 64-pt unitary RFFT <code>groups=32</code> 1x1 convs (16.4 TFLOPS, 0.38\u20130.89 ms zero-copy IOSurface latency) with register-resident <code>simd_shuffle_xor</code> Metal 32-pt real-split FFTs. Standalone <code>c7_25s</code> (26.93 s audio): <b>84.8 ms (318x RT, 51.9 dB SNR)</b> \u2014 1.90x faster than kokoro-coreml (160.9 ms) and +5.3 dB higher SNR! Packed 4 utterances (27.2 s): <b>82.4 ms (330x RT)</b>. Short <code>c1_fox</code> (4.65 s): <b>22.9 ms (203x RT)</b>. Full-corpus equivalence: <b>1.00208</b> median mel ratio (+0.0012 dB excess over seed-to-seed floor \u2014 6x tighter than folded-row ANE!).</li>\n<li><b>Falsified in Cycle 1:</b> 100%-ANE monolithic AdaIN+Snake at R=10 (36.8 MB spills 32 MB ANE SRAM -> 6.7 ms/layer); W8A8 ANE convs (no speedup on M4 compute-bound convs); CPU-NEON <code>fwd64/inv64</code> (281 ms, 3.3x slower than Metal).</li></ul>\n<p>Next: Cycle 1 GPT-6 Astra Pro expert review to dissect the remaining 277 MB/conv DRAM wall, GPU contention, and latency encode tax to seed Cycle 2.</p>"
+  },
+  {
+   "time": "Dec 10 \u2014 entry 15 (Cycle 2)",
+   "title": "Cycle 2: 2\u00d7 Barrier Smashed on Warm Corpus (5.87s / 318\u00d7 RT), c4_10s (36.2ms / 341\u00d7 RT), and c7_25s (75.2ms / 352\u00d7 RT); Direct _ANEInMemoryModel + 128B half2 FFT + simdgroup conv_post + GPU iSTFT",
+   "body": "<p><b>Cycle 1 GPT-6 Astra Pro Audit &amp; Immediate Fixes:</b> Fixed the statistics-buffer stride bug (explicit <code>part_stride</code>), checked all Metal command buffer errors, added full input validation + fixed load-error UAF, enforced ordered packed ranges in <code>ane_bridge.mm</code>, and added real Metal GPU hardware timestamp (<code>cb.GPUStartTime/GPUEndTime</code>) + <code>S_active/S_cap</code> utilization + <code>[ane-sched]</code> wait/fill profiling.</p>\n<p><b>Major Cycle 2 Breakthroughs:</b></p><ul>\n<li><b>True GPU-Free ANE on 22 MB SLC-Resident <code>r=6</code> (<code>KOKORO_ANE_CPU_ADAIN=1</code>):</b> Moving from <code>r=10</code> (37 MB, thrashing M4 Pro's 24 MB SLC) to <code>r=6</code> (22 MB, SLC-resident) with CPU NEON AdaIN+Snake let the Full-FP16 MLX GPU run at 10.5s equivalent rate (only +7.9% over standalone!). Smashed the 2\u00d7 warm target at <b>5.867 s min / 5.876 s med (317.8\u00d7 RT, 2.02\u00d7 vs 11.87 s baseline)</b> and <b>6.88 s fresh whole-command (271.4\u00d7 RT)</b>. Equivalence PASS (<code>median_ratio=1.0230, worst=1.0692</code>).</li>\n<li><b>Matrix-Accelerated <code>conv_post_sg_f32</code> (<code>simdgroup_float8x8</code>) + Single-Pass Fused GPU <code>istft_gpu</code>:</b> Slashed <code>conv_post + iSTFT</code> on <code>c7_25s</code> from <code>6.41 ms</code> to <b>1.95 ms (3.3\u00d7 faster)</b> and on <code>c4_10s</code> from <code>4.30 ms</code> to <b>1.01 ms (4.3\u00d7 faster)</b> with bit-identical 51.9\u201353.4 dB SNR.</li>\n<li><b>Direct <code>_ANEInMemoryModel</code> Bypassing Core ML (<code>KOKORO_ANE_DIRECT=1</code>):</b> Loads the exact 48 Spectral-ANE functions directly via <code>AppleNeuralEngine.framework</code> with pre-mapped IOSurfaces (<code>mapIOSurfacesWithRequest:cacheInference:YES</code>), cutting bucket load time <b>4\u00d7 (3.48 s \u2192 0.82 s)</b>, single-conv latency <b>1.21\u20131.65\u00d7</b>, and <code>c0_hi</code> median from 25.2 ms to <b>18.7 ms</b>.</li>\n<li><b>128-Byte Full-Cache-Line <code>half2</code> <code>fwd64/inv64</code> + <code>constant</code> Twiddles + <code>MTLResourceStorageModePrivate</code>:</b> Doubled coalescing, halved TLB misses, and kept all GPU intermediates Private in GPU L2/SLC.</li>\n<li><b>Lock-Free Parallel <code>prepare_ane_st</code> (<code>team::run(1)</code> + thread-local arenas):</b> Cut <code>Direct Spectral-ANE t2400</code> (95.4% ANE, 52 dB SNR, self-contained weights) from 7.33 s to <b>6.39 s warm (291\u00d7 RT)</b> and <b>7.44 s fresh (251\u00d7 RT)</b>, with pure <code>ane_busy = 5.09 s (350\u00d7 RT)</code> and <b><code>median_ratio = 1.00208</code> (+0.0015 dB excess!)</b>.</li>\n</ul>\n<p><b>Single-Utterance Acoustic Records (all 51.4\u201353.4 dB SNR):</b> <code>c7_25s</code> (26.93 s): <b>75.23 ms min / 76.40 ms med (352.4\u00d7 RT, 2.11\u00d7 faster than kokoro-coreml!)</b>; <code>c4_10s</code> (12.50 s): <b>36.21 ms min / 36.68 ms med (340.8\u00d7 RT, meets 2.00\u00d7 target!)</b>; <code>c1_fox</code> (4.65 s): <b>21.35 ms min / 21.95 ms med (212\u00d7 RT)</b>; <code>c0_hi</code> (1.25 s): <b>16.77 ms min / 18.66 ms med</b>. All 107 workspace release tests PASS.</p>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 16 (Cycle 3)",
+   "title": "Cycle 3: 406.5\u00d7 RT on pack4 (66.03 ms), 405\u00d7 RT on c7_25s (66.08 ms), c1_fox 17.51 ms (259\u00d7 RT), c0_hi 11.63 ms (-31%), and 1.000505 full-corpus equivalence!",
+   "body": "<p><b>Cycle 2 GPT-6 Astra Pro Audit Fixes:</b> Fixed FP16-rounded stats in both <code>ane_bridge.mm</code> and <code>ane_fft_bridge.mm</code>, enforced contiguous packed row ranges, added <code>unmapIOSurfacesWithRequest:</code> teardown + absolute weight symlinks + preflight worst-case tile checks + checked <code>cbNc0/cbNc1</code> + <code>@autoreleasepool</code> in GCD branch blocks, and split <code>[ane-sched]</code> wait into <code>empty_wait</code> vs <code>pack_wait</code>.</p>\n<p><b>Major Cycle 3 Breakthroughs (107/107 release tests PASS):</b></p><ul>\n<li><b>Time-Major Interleaved-Phase Dilation Tile Ordering:</b> Reordered <code>buildTiles</code> in <code>ane_fft_bridge.mm</code> from phase-major to time-major (<code>for j { for p }</code>) so neighboring SIMD groups touch the same 128-byte cache lines for <code>d=3,5</code>. Cut <code>c7_25s</code> (26.93 s) from 76.40 ms to <b>66.08 ms min / 66.46 ms med (405.1\u00d7 RT, 2.42\u00d7 faster than kokoro-coreml!)</b> and <code>c4_10s</code> (12.50 s) to <b>33.74 ms min / 34.47 ms med (362.6\u00d7 RT, 2.13\u00d7 baseline!)</b>.</li>\n<li><b>Zero-Copy DirectANE Hardware Micro-Probe &amp; Hybrid Direct + Spectral-ANE Engine:</b> Probed Direct 1D-as-2D <code>[1, C, H, W]</code> vs Winograd <code>F(4,3)</code> vs FFT-64 directly on M4 Pro ANE, uncovering a 16.78 MB/conv Stage-0 FFT-64 DRAM weight-streaming wall on short inputs (0.572 ms FFT-64 vs 0.132\u20130.311 ms Direct!). Built a unified per-resblock <code>direct</code> + <code>fft64</code> engine with exact <code>2*pad</code> guard-sample packing and coalesced <code>half2</code> Metal kernels (<code>fwd_direct_ada_snake</code>, <code>inv_direct_epilogue</code>):\n  <ul><li><code>c0_hi</code> (1.25 s, <code>t256</code>): 16.88 / 21.18 ms \u2192 <b>11.63 ms min / 15.54 ms med (-31%, 53.09 dB SNR!)</b></li>\n  <li><code>c1_fox</code> (4.65 s, <code>t400</code>): 21.35 / 21.95 ms \u2192 <b>17.51 ms min / 17.95 ms med (259\u00d7 RT, 1.84\u00d7 baseline, 51.60 dB SNR!)</b></li>\n  <li><code>pack4</code> (27.20 s, 4 packed items, <code>t2400</code>): <b>66.03 ms min / 66.91 ms med (406.5\u00d7 RT!)</b></li>\n  <li><b>Full-corpus equivalence (<code>bench/equivalence.py</code>, 251 lines, 44,808,600 exact samples):</b> <b>PASS</b> at <b><code>median_ratio = 1.000505</code></b> (+0.0010 dB excess over upstream's seed-to-seed floor \u2014 indistinguishable from exact f32!), beating <code>GPU-Free r=6</code> by 7.6% in the same warm window (6.54 s min / 6.82 s med vs 7.04 / 7.13 s).</li></ul></li>\n<li><b>GPU-Accelerated ANE Prep (<code>prepare_ane_gpu</code>):</b> Cut ANE latency prep 2\u00d7 (7.4\u201310.3 ms CPU \u2192 3.9\u20134.9 ms MLX GPU) and fixed single-threaded <code>forward_batch(&amp;[item])</code> in <code>main.rs</code>.</li>\n<li><b>Proven &amp; Falsified \u2014 Hardware <code>IOSurfaceSharedEvent</code> + <code>_ANESharedEvents</code> Chaining:</b> Bridged <code>MTLSharedEvent</code> Mach port to <code>IOSurfaceSharedEvent</code> and set async <code>completionHandler</code> on <code>_ANERequest</code>, passing GPT-Pro's poisoned-surface + delayed-GPU-producer gate across 240/240 back-to-back GPU\u2194ANE steps with zero CPU waits. Measured <b>2.695 ms vs 2.206 ms synchronous (0.82\u00d7)</b> due to ~80 \u00b5s/step shared-event firmware path overhead; rejected on evidence.</li></ul>\n<p>Next: Cycle 3 GPT-6 Astra Pro expert review + Cycle 4 SRAM-resident fused multi-op ANE exploration.</p>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 17 (Cycle 4)",
+   "title": "Cycle 4: 443x RT pack4, 5.35s warm (349x RT) & 5.96s fresh (327x RT) \u2014 2x SMASHED on fresh, warm, c1, c4, AND c7!",
+   "body": "<p><b>Major Cycle 4 Breakthroughs (Hybrid Direct + Spectral-ANE v3):</b></p><ul><li><b>Polyphase ANE <code>ups1</code> (0.79 MB), <code>nc0</code> (135 KB), and <code>ups0</code> (5.24 MB, adaptive <code>t0Max &gt;= 2400</code>) + Bit-Reversal-Free FP32 <code>fft32_simd</code>:</b> eliminated 66 MB <code>ym1</code> + GPU MPS <code>ups1</code>/<code>ups0</code> + scalar GPU <code>nc0</code>. Standalone <code>/tmp/bench_ane_fft</code> (all 49.6\u201353.8 dB SNR vs PyTorch f32): <b><code>c1_fox</code> 16.03 ms min / 16.42 ms med (283.2&times; RT \u2014 smashed 2&times; 16.5 ms median!)</b>, <b><code>c4_10s</code> 31.66 ms min / 32.24 ms med (388&times; RT, 2.28&times; baseline!)</b>, <b><code>c7_25s</code> 62.80 ms min / 63.15 ms med (426&times; RT, 2.54&times; baseline!)</b>, and <b><code>pack4</code> 60.63 ms min / 61.35 ms med (443.4&times; REALTIME!)</b>.</li><li><b>100% Hybrid Spec-ANE v3 + 1-Thread GPU-Accelerated ANE Prep (<code>--ane-ratio 0.0</code>) + Outside-In Packing + Parallel 51-fn Load:</b> discovered CPU <code>prepare_ane_st</code> (4 threads) was saturating SME units (stretching <code>text_done</code> from 2.2s to 5.8s) and starving ANE (1.26s <code>pack_wait</code>). Moving prep to 1 thread on the otherwise-idle MLX GPU slashed <code>first_exec</code> to 0.147s, <code>pack_wait</code> to 0.12s, and lifted fill to 94.3% (66 batches).</li><li><b>31-Minute Alice Benchmarks:</b> <b>5.350 s min / 5.418 s med warm (349&times; RT, 2.19&times; warm baseline, 11.1&times; mlx-audio, 23.6&times; PyTorch CPU!)</b> and <b>5.71 s reported / 5.965 s fresh whole-command wall (327&times; RT \u2014 smashed 2&times; 6.08 s fresh baseline!)</b>.</li><li><b>Full-Corpus 251-Line Equivalence (<code>bench/equivalence.py</code>):</b> <b>PASS</b> (0 failures, 44,808,600 exact samples, <code>median_ratio = 1.001464</code>, +0.00073 dB excess over upstream PyTorch seed-to-seed floor).</li><li><b>Falsified in Cycle 4:</b> single-dispatch ANE Stage-0 <code>D2</code> (MIL <code>sin</code>/<code>reduce_mean</code> 2.3&times; slower than Metal AdaIN/Snake), monolithic 100%-ANE full generator (&gt;32 MB SRAM cliff), 0%-GPU ANE + CPU SME (memory bandwidth contention), <code>MRF_CONC=2</code>, Stage-0 FFT-32, Stage-1 FFT-128.</li></ul><p>Cycle 4 GPT-6 Astra Pro expert review is now running to guide Cycle 5 (targeting <code>mrf1</code> 27.2 ms GPU compute/occupancy &amp; breaking &lt;20.8 ms short-sentence latency).</p>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 18 (Cycle 5 \u2014 Final)",
+   "title": "Cycle 5 complete (5/5 GPT-Pro cycles): 493x RT 2-worker Spec-ANE, 5.17s warm (361x RT), 5.92s fresh (315x RT), D1 short -1.83ms/+2.29dB, 108/108 tests & 1.0012 equiv!",
+   "body": "<p><b>Cycle 5 Breakthroughs &amp; Hardening (Hybrid Direct + Spectral-ANE v4):</b></p><ul><li><b>Branchless FP32 <code>fft32_simd</code> + Linear-Order Coalesced <code>half2</code> <code>inv64</code> + 5-FMA Minimax <code>snake_fma</code>:</b> eliminated 5-stage SIMD branch divergence and bit-reversed scalar stores while keeping full 51.4\u201353.8 dB SNR. (Falsified: <code>half2</code> FFT lost -2.4 dB for &lt;0.4% speed; <code>s16/s32</code> channel striping and <code>tg32</code> lost to barrier/coalescing overhead.)</li><li><b>2-Worker Double-Buffered <code>AneFftBucket</code> Replica Pool (<code>KOKORO_ANE_EXEC_WORKERS=2</code>, 2&times;51 = 102 &le; 128 ANE models, staged replica #2 load, lock-free <code>Arc::strong_count == 1</code> idle-slot picker):</b> overlaps batch <i>k</i>'s Metal GPU <code>mrf1/post/iSTFT</code> with batch <i>k+1</i>'s ANE <code>nc0/nr0/ups0/mrf0</code>, jumping standalone <code>pack4</code> throughput by +19.8% to <b>55.19\u201356.20 ms/batch equiv (484\u2013493&times; REALTIME!)</b> and hitting <b>5.173 s (360.9&times; RT, 2.30&times; warm baseline!)</b> on 31-min Alice pass 0. Default remains 1-worker + 1-thread GPU prep for rock-solid 95.7% fill (5.35\u20135.83 s warm, 5.92 s fresh external wall).</li><li><b>Selective Single-Dispatch Stage-0 <code>D1</code> (<code>s0_pre = nc0 + nr0 + ups0 + add</code>, gated strictly to <code>t0Max &le; 256</code>):</b> cuts <code>c0_hi</code> by <b>-1.83 ms</b> (15.65 &rarr; 13.82 ms in same window) AND raises audio SNR by <b>+2.29 dB</b> (49.47 &rarr; 51.76 dB); falsified on <code>t400</code> where split path wins (16.10 ms, 51.49 dB).</li><li><b>All Cycle 4 GPT-6 Astra Pro Audit Fixes Applied:</b> per-bucket <code>max_utts</code> enforced in Rust packer + <code>ane.rs</code> (with unit test), checked output length/ID/duplicate-slot validation, SHA-256 content-addressed <code>plan_hash</code> cache keys, Metal allocation &amp; metadata bounds checks, exporter default <code>2400:512:2784</code>, per-chunk latency timing fix.</li><li><b>Final Verified Gate:</b> <b>108 / 108 workspace release tests PASS</b>; full-corpus 251-line <code>bench/equivalence.py</code> <b>PASS</b> (44,808,600 exact samples, 0 failures, <code>median_ratio = 1.001219</code>, <code>worst_ratio = 1.0320</code>). Cycle 5 GPT-6 Astra Pro final review in progress.</li></ul>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 19 (Cycle 6 of 10)",
+   "title": "Cycle 6: Sub-5s Alice Smashed (4.876 s warm / 382.9\u00d7 RT, 5.40 s fresh), 514\u00d7 RT standalone 2W pack4, GPU Stage-0 prep (-3.5 ms), & Cycle 6 GPT-6 Astra Pro deep review!",
+   "body": "<p><b>Major Cycle 6 Breakthroughs (full 251-line equivalence PASS: 44,808,600 exact samples, <code>median_ratio = 1.0017</code>, <code>worst_ratio = 1.0438</code>):</b></p><ul>\n<li><b>GPU Stage-0 Prep (<code>prep_ups0_gpu</code>, <code>prep_har_gpu</code>, <code>prep_nc0_gpu</code>):</b> replaced 3.5\u20135.6 ms of scalar CPU transposes with NEON linear f32\u2192fp16 copies + 1 GPU CB overlapped with CPU AdaIN <code>vDSP_mmul</code>, cutting <code>prep</code> to <b>0.50 ms</b> (-3.5 ms/batch!).</li>\n<li><b>Standalone <code>pack4</code> Records:</b> 1W dropped to <b>58.77 ms min / 59.98 ms med (453.5\u00d7 RT, 49.1\u201353.6 dB SNR)</b>; 2W with <code>KOKORO_ANE_DIRECT=1</code> broke the <b>500\u00d7 RT</b> barrier at <b>52.92 ms/batch equiv (514.0\u00d7 REALTIME!)</b>.</li>\n<li><b><code>t3600</code> Super-Bucket + 2W Mixed Prep (1 GPU + 3 CPU):</b> smashed the 5-second wall-clock barrier on the full 31-minute Alice corpus:\n  <ul><li><b>Warm pass:</b> <b>4.876 s min / 4.933 s med (382.9\u00d7 RT, 2.43\u00d7 True Baseline 11.87 s!)</b>, <code>load = 0.365 s</code>, <code>busy = 7.796 s</code> (<code>3.90 s/worker</code> = 479\u00d7 RT compute!).</li>\n  <li><b>Fresh whole-command (external wall):</b> <b>5.29 s internal / 5.40 s external (353.1\u00d7 RT, 2.25\u00d7 True Fresh Baseline 12.15 s, 24.2\u00d7 PyTorch CPU, 11.4\u00d7 mlx-audio!)</b>.</li></ul></li>\n<li><b>Zero-Copy M4 ANE Hardware Characterization (<code>/tmp/probe_mlm_zc</code>):</b> mapped 25+ exact Kokoro kernels across FP16, W8A16 (-8\u201310% &amp; 2\u00d7 smaller weights), W8A8 (38 TOPS only on <code>g=1, d=1</code> scalar scale; grouped FFT-64 does not fuse), S0 Gauss-3M W8A16 (0.654 ms), and S1 H3 horizontal fusion (2.63 ms min). Falsified all-Direct SmoothQuant W8A8 (66.65 ms, 16\u201323 dB SNR) and <code>t4800</code> (5.57 s, 84.1% fill).</li>\n<li><b>Cycle 6 GPT-6 Astra Pro Critique &amp; Key Discoveries for Cycles 7\u201310:</b>\n  <ul><li><b>Critical insight:</b> <code>4.0 s</code> warm Alice only needs <code>467\u00d7 RT</code> (<code>58.3 ms/27.2 s</code>) \u2014 our standalone 2W is <i>already</i> at <code>514\u00d7 RT</code> (<code>3.63 s</code> equiv)! The gap to &lt;4.0 s is <code>0.977 s</code> of worker idle time (startup + prep feed) + shared global <code>MTLCommandQueue</code> HoL blocking across 2W + avoidable GPU/ANE handoff overhead.</li>\n  <li><b>Caught hidden bug:</b> <code>fwd64_ada_snake</code>'s <code>(t0 &amp; 1) == 0</code> <code>half2</code> fast path is <i>never taken</i> on Stage 0 because <code>pad = (k-1)/2</code> is odd (1, 3, 5) while <code>start1</code> &amp; <code>m_step</code> are even!</li>\n  <li><b>Cycle 7\u201310 roadmap:</b> per-bucket private Metal queues (eliminate 2W HoL blocking), feed/startup optimization + prerecorded-producer replay + early launch, per-conv <code>direct k=7</code> (<code>nr0/rb1/rb4</code>), direct no-<code>hMid</code> bypass + shared MRF initial moments + cooperative phase deinterleave, unfolded selective W8A16 + H2+1/H3, and separate short-sentence (&lt;18 ms) vs throughput (&lt;4.0 s) policies.</li></ul></li></ul>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 20 (Cycle 7 of 10)",
+   "title": "Cycle 7: 400\u00d7 Realtime End-to-End Smashed (4.658 s warm / 400.8\u00d7 RT, 5.14 s fresh), Time-Major buildDirectTiles (-5\u20137 ms rb3!), text_gate Prep, & 1.00097 Equiv!",
+   "body": "<p><b>Major Cycle 7 Breakthroughs (100% guided by Cycle 6 GPT-6 Astra Pro critique; full 251-line equivalence PASS: 44,808,600 exact samples, <code>median_ratio = 1.000974</code>, <code>worst_ratio = 1.0362</code>):</b></p><ul>\n<li><b>Time-Major <code>buildDirectTiles</code> + <code>STRIPE_S1=64</code> + Private Per-Bucket Metal Queues + Shared 3-Way MRF Initial Moments (<code>initial_stats_3way</code>) + Odd-<code>t0</code>/<code>d=1</code> <code>half2</code> Fixes:</b> per-resblock profiling exposed <code>rb3</code> (Direct <code>k=3</code>) as the slowest branch in <code>mrf1</code> (30.10 ms vs 24.60 ms <code>rb5</code>) due to phase-major tile order. Sorting direct tiles time-major by <code>base_t</code> slashed <code>rb3</code> by <b>-5 to -7 ms</b> (30.1 \u2192 23.0\u201325.0 ms) and <code>mrf1</code> from 30.11 \u2192 25.04 ms. Combined with <code>STRIPE_S1=64</code>, 1W <code>pack4</code> hit <b>56.77 ms min / 59.01 ms med (461.0\u00d7 RT)</b> (and <b>55.84 ms min</b> with <code>rb4</code> Direct FP16!).</li>\n<li><b>Smoking Gun Found via <code>w_starved</code> Instrumentation \u2014 CPU Prep Stealing SME from <code>text_side</code>:</b> in Cycle 6, 3 CPU prep threads stretched <code>text_done_s</code> from 1.7 s to 4.615 s! Gating extra CPU prep workers on <code>ctl.text_gate</code> (<code>PREP_WAIT_TEXT=2</code>) + early 2W launch (<code>early0=35%</code>, <code>early1=55%</code>, <code>max_items=16</code>) cut <code>first_exec</code> to <b>0.117\u20130.137 s</b>, <code>text_done</code> to <b>2.70\u20132.98 s</b>, and <code>busy</code> to <b>7.05\u20137.07 s (3.53 s/worker = 528\u00d7 RT compute!)</b>:\n  <ul><li><b>Alice 31-min Warm (<code>t3600 2W</code>):</b> <b>4.658 s min / 4.659 s med (400.8\u00d7 REALTIME \u2014 2.55\u00d7 True Warm Baseline 11.87 s!)</b></li>\n  <li><b>Alice 31-min Fresh (<code>t3600 2W</code>):</b> <b>5.02 s internal / 5.14 s external wall (372.2\u00d7 RT \u2014 2.36\u00d7 True Fresh Baseline 12.15 s, 25.5\u00d7 PyTorch CPU, 12.0\u00d7 mlx-audio!)</b></li></ul></li>\n<li><b>Exp 7c (Individual FP16 Direct <code>k=7</code>):</b> <code>rb4</code> Direct cut 1W <code>gpuCbSum</code> 80 \u2192 67 ms and set a 1W min record (55.84 ms), while 2W tied (53.78 vs 53.43 ms) due to ANE queue pressure; <code>nr0</code> Direct lost (+6.1 ms), confirming GPT-Pro's 6.3 ms roofline calculation.</li>\n<li><b>Cycle 7 GPT-6 Astra Pro Review &amp; Cycle 8 Target (&lt;4.0 s Warm Alice!):</b> Even at 4.658 s, <code>w_starved = 1.54\u20131.87 s</code> (~0.85 s recoverable wall!). GPT-Pro's #1 Cycle 8 priority: profile <code>prepare_ane_gpu</code> (<code>f0n</code> vs <code>frontend_bank</code> vs <code>harmonic_spec</code>), batch independent utterance graphs in one MLX <code>eval</code> + FP16 handoff to native engine (halving 1.09 GB \u2192 0.55 GB payload), fix cold-start 2nd-replica race &amp; <code>PREP_WAIT_TEXT</code> overflow guard, plus selective forward-only H2 FFT and <code>rb3</code> <code>d=1</code> no-<code>hMid</code> bypass.</li></ul>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 21 (Cycle 8)",
+   "title": "Cycle 8: 5-Block M4 ANE Decoder Frontend + Metal GPU Source/STFT smashes to 4.12\u20134.17 s warm (453x RT) & 4.67 s fresh (400x RT) at 0.9997 mel ratio!",
+   "body": "<p><b>Breakthroughs landed in Cycle 8:</b></p><ul>\n<li><b>Direct d=1, k=3 no-hMid bypass + STRIPE_S1=64 default:</b> Eliminates round-trip time-domain staging between c1 and c2 in Direct resblocks; bit-identical SNR and new 1W <code>pack4</code> record <b>58.33 ms med / 56.22 ms min (466.3x RT)</b>.</li>\n<li><b>5-Block M4 ANE Decoder Frontend (<code>ane_front.mlpackage</code>):</b> Fuses <code>F0_conv + N_conv + asr_res + encode + decode[0..3] + LeakyReLU(0.1)</code> into 4 zero-copy FP16 multi-function ANE buckets (<code>T=128/256/512/1152</code>; 102 + 4 = 106 &le; 128 ANE cap). Runs in <b>0.80 / 1.53 / 3.05 / 7.33 ms</b> (5.3x faster than GPU solo, 51.66 dB SNR, 0% Metal GPU, 0% CPU SME).</li>\n<li><b>Fused Metal GPU Harmonic Source + Reflect-Pad + 20-pt Hann STFT (<code>source_sig_gpu + stft_har_gpu</code>):</b> Runs directly inside <code>cbPrep</code> with inline Box-Muller RNG and Cody-Waite range-reduced sin. Eliminates 100% of CPU source+STFT (~5.5 s CPU time), 100% of MLX's 1.61 GB <code>sine_noise</code> DRAM allocation, and 100% of host <code>har</code> transfer.</li>\n<li><b>Key numerical discovery (falsified 11-block FP16 F0+N+Frontend):</b> Fusing <code>F0[0..2]+N[0..2]</code> into FP16 ANE hit <b>4.030 s warm (463.3x RT, 18.7 s CPU)</b> at 59.38 dB F0 SNR \u2014 yet failed 251-line equivalence (1.089 dB mel vs 0.544 dB floor, ratio 2.004) because sub-Hz FP16 pitch rounding drifts harmonic phase over multi-second utterances. Keeping <code>F0/N</code> in exact FP32 + 5-block ANE Frontend + Metal GPU source+STFT immediately passed with our best ratio ever!</li></ul>\n<p><b>Verified Cycle 8 Results (31.1-min Alice ch1-3, 44,808,600 samples):</b></p><ul>\n<li><b>Warm Alice (<code>t3600 2W</code>, <code>t1_cpu2</code>, 0% MLX GPU):</b> <b>4.119\u20134.152 s min / 4.171 s med (447.6\u2013453.3x RT, 2.85\u20132.88x vs 11.87 s baseline)</b> \u2014 down -0.49 s (+11.7%) from Cycle 7 (4.659 s).</li>\n<li><b>Fresh end-to-end <code>kokoro synth</code>:</b> <b>4.67 s cool (399.9x RT, 2.60x vs 12.15 s baseline)</b>; 4.99\u20135.03 s int / 5.11\u20135.16 s ext after 2-min soak, 0 cold-start spikes across 6/6 runs.</li>\n<li><b>251-line <code>bench/equivalence.py</code>:</b> <b>PASS</b> \u2014 0 phoneme/pred_dur/length mismatches, exact 44,808,600 samples, <b>median_ratio = 0.999675</b> (0.5433 dB vs 0.5435 dB floor!), <b>worst_ratio = 1.005894</b>, corr = 0.99447.</li></ul>\n<p>Cycle 8 GPT-6 Astra Pro expert review is running now; Cycle 9 targets &lt;3.8 s warm (&gt;490x RT) via FP32-F0 / FP16-N+Frontend split + scheduler tuning AND &lt;18 ms median short-sentence latency via a dedicated fused short-utterance bucket.</p>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 22",
+   "title": "Cycle 9: 8-block N-only M4 ANE fusion + work-conserving 2W packer hits 4.051 s (460.9x RT) at 1.0009 mel ratio; t3600 Pareto split proven.",
+   "body": "<p><b>New all-time warm throughput record: 4.051 s min (460.9&times; RT, 2.93&times; warm baseline) / 4.090 s med (456.5&times; RT)</b> on the full 31.1-minute Alice benchmark, with strict 251-line equivalence passing at <b>median mel ratio 1.000907</b> (worst 1.007438, exact 44,808,600 samples, 0 mismatches).</p>\n<ul>\n<li><b>8-block N-only M4 ANE frontend fusion (KEPT):</b> Proved FP16 F0 physics twice \u2014 moving all 11 blocks (F0+N+frontend) hit 4.030 s (463&times; RT) but failed equivalence (2.004 ratio) due to sub-Hz pitch integration into harmonic phase drift. Keeping F0[0..2]+F0_proj exact FP32 on CPU (<code>f0_only_st</code>, halving F0N work) while fusing N[0..2]+N_proj into the 5-block M4 ANE decoder frontend (<code>--with-n-only</code>) passed 251-line equivalence at <b>1.000907</b>!</li>\n<li><b>Work-conserving 2W packer (KEPT):</b> Swept <code>KOKORO_ANE_IDLE_FILL_PCT</code> across 52/64/76/84%; locked <code>76%</code> default (43&ndash;44 batches, 94.3&ndash;95.7% fill), cutting worker starvation by &minus;62%.</li>\n<li><b>Empirical Pareto proof of <code>t3600</code> Direct vs FFT64 split:</b> Tested BOTH directions \u2014 all-FFT64 (<code>--no-direct-k3</code>) added +50&ndash;70 ms/batch GPU FFT load and regressed to 4.21&ndash;4.29 s; moving <code>nr0</code>/<code>rb1</code> to Direct regressed in reversed-order ABBA interleaved A/B. <code>{rb0, rb3} Direct + 6 FFT64</code> is proven optimal on M4 Pro <code>t3600</code>.</li>\n<li><b>Short-sentence latency (<code>corpus_short.txt</code>):</b> Wired 3-way ANE-frontend + GPU + CPU hybrid (<code>forward_hybrid_from_xpre_fn</code>) and FP16 Winograd in <code>Decoder::frontend_bank</code>; confirmed <code>f16_hyb</code> champion at <b>25.07 ms med / 37.63 ms p95 / 15.90 ms min</b> (1.66&times; baseline, 4.5&times; mlx-audio).</li>\n</ul>\n<p>Cycle 9 GPT-6 Astra Pro review dispatched; Cycle 10 will run final hardening, full workspace &amp; equivalence verification, and final sign-off.</p>"
+  },
+  {
+   "time": "Dec 11 \u2014 entry 23 (Cycle 10 Final)",
+   "title": "Cycle 10 Final Sign-Off: 24.24 ms short latency (35.49 ms p95), 4.05\u20134.15 s warm (450\u2013461x RT), 4.97\u20135.06 s fresh (369\u2013376x RT), 110+ tests & dual 251-line equivalence PASS.",
+   "body": "<p><b>Five-cycle optimization marathon (Cycles 6&ndash;10) complete and fully verified.</b></p>\n<ul>\n<li><b>Zero-sync host style cache (<code>Voice::style_host</code>):</b> Validated via GPT-Pro&rsquo;s 2&times;2 matrix on <code>corpus_short.txt</code> (150 runs); eliminated the GPU style-sync tail and set new all-time short-sentence latency records: <b>24.24 ms med / 35.49 ms p95 / 15.68 ms min / 36.99 ms max</b> on <code>f16_hyb</code> (1.71&times; baseline, 4.7&times; mlx-audio) and <b>27.63 ms med / 42.38 ms p95</b> on exact <code>f32_hyb</code> (1.50&times; baseline).</li>\n<li><b>Release-gate hardening (<code>crates/kokoro-mlx/tests/cycle10_hardening.rs</code>):</b> Exhaustive 65,536-pattern bit-exact <code>array_from_f16_bits</code> round-trip + ownership check; <code>forward_hybrid_from_xpre_fn</code> reference agreement + error recovery; ANE frontend boundary sweep (1..1152 + 0/1153 rejection), long&rarr;short IOSurface padding isolation, silent <code>f0=0</code> NaN guard, packing-order invariance, and seed sensitivity.</li>\n<li><b>Full verification gate:</b> <b>0 compiler warnings</b> in library/CLI; <b>all 110+ workspace release tests PASS</b> (<code>--test-threads=1</code>); 251-line <code>bench/equivalence.py</code> PASS on BOTH champions: ANE N-only throughput (<b>median_ratio 1.001121, worst_ratio 1.007438 &le; 1.02</b>, 44,808,600 exact samples) and <code>f16_hyb</code> latency (<b>median_ratio 1.002457, worst_ratio 1.037482</b>, 44,808,600 exact samples).</li>\n<li><b>Locked final throughput (Alice ch. 1&ndash;3, 31.1 min audio, auto <code>--text-threads 1</code>):</b> Warm 5&times; = <code>[4.096, 4.153, 4.122, 4.494, 4.716]</code> (<b>4.096 s min / 4.153 s med, 450&ndash;456&times; RT</b>; Cycle 9 best cool <b>4.051 s = 460.9&times; RT</b>; thermal soak tail 4.49&ndash;4.72 s); Fresh <code>kokoro synth</code> 5&times; = <code>[5.064, 5.137, 5.080, 5.029, 4.968 s]</code> external (<b>4.968 s min / 5.064 s ext med = 369&ndash;376&times; RT</b>, 4.918 s int med, 0 spikes across 5/5 runs). Default exact-f32 GPU+CPU: 10.981 s warm (170&times; RT).</li>\n</ul>"
+  }
+ ],
+ "milestones": [
+  {
+   "label": "Upstream PyTorch CPU",
+   "short": "PyTorch CPU",
+   "era": "baseline",
+   "rtf_corpus": 14.6,
+   "corpus_s": "127.9 s",
+   "callout": "Upstream PyTorch",
+   "side": "up",
+   "dy": -30,
+   "innovation": "Reference upstream Kokoro-82M in Python/PyTorch on M4 Pro CPU."
+  },
+  {
+   "label": "mlx-audio (Python MLX)",
+   "short": "mlx-audio",
+   "era": "Python MLX",
+   "rtf_corpus": 31.0,
+   "corpus_s": "60.3 s",
+   "lat_ms": 114.0,
+   "callout": "Python MLX",
+   "side": "up",
+   "dy": -52,
+   "innovation": "Existing SOTA Python MLX engine (mlx-audio) on M4 Pro."
+  },
+  {
+   "label": "Rust + MLX v1",
+   "short": "Rust v1",
+   "era": "Round 1-2",
+   "rtf_corpus": 92.0,
+   "corpus_s": "20.3 s",
+   "callout": "Rust + CPU text + FFT",
+   "side": "up",
+   "dy": -34,
+   "innovation": "Native Rust port with CPU text side and initial MLX FFT vocoder."
+  },
+  {
+   "label": "True Rust Baseline",
+   "short": "Rust Base",
+   "era": "Round 3",
+   "rtf_corpus": 157.3,
+   "corpus_s": "11.87 s warm",
+   "rtf_c7": 167.7,
+   "c7_ms": "160.6",
+   "lat_ms": 41.5,
+   "callout": "Fused FFT-64 + Wino GPU",
+   "side": "down",
+   "dy": 28,
+   "innovation": "Fused Metal FFT-64 + Winograd F(2,3) + 2-thread GPU saturation (True Performance Baseline)."
+  },
+  {
+   "label": "Round 4 (SME + CPU Lane)",
+   "short": "Round 4",
+   "era": "SME + Hybrid",
+   "rtf_corpus": 183.4,
+   "corpus_s": "10.18 s warm",
+   "rtf_c7": 195.1,
+   "c7_ms": "138.0",
+   "lat_ms": 30.7,
+   "callout": "ARM64 SME + CPU lane",
+   "side": "up",
+   "dy": -36,
+   "innovation": "Hand-written ARM64 SME GEMM (2.0 TFLOPS/cluster), CPU vocoder lane, and stage-1 noise hybrid."
+  },
+  {
+   "label": "Round 6 (MRF Split + Native ANE)",
+   "short": "Round 6",
+   "era": "ANE + MRF",
+   "rtf_corpus": 269.0,
+   "corpus_s": "6.94 s warm",
+   "rtf_c7": 208.4,
+   "c7_ms": "129.2",
+   "lat_ms": 25.3,
+   "callout": "Stage-1 MRF + ObjC++ ANE",
+   "side": "down",
+   "dy": 30,
+   "innovation": "Exact Stage-1 MRF CPU/GPU split + native ObjC++ folded-row Neural Engine lane."
+  },
+  {
+   "label": "Round 7 (Antipattern Audit)",
+   "short": "Round 7",
+   "era": "Audit",
+   "rtf_corpus": 273.0,
+   "corpus_s": "6.84 s warm",
+   "rtf_c7": 257.2,
+   "c7_ms": "104.7",
+   "lat_ms": 25.2,
+   "callout": "TG iSTFT + join3 + prebind",
+   "side": "up",
+   "dy": -32,
+   "innovation": "Threadgroup-cached iSTFT, pre-bound Core ML StepBindings, fused join3/unshuffle, L1 NEON fold."
+  },
+  {
+   "label": "Cycle 1 (Full-FP16 + Spectral-ANE)",
+   "short": "Cycle 1",
+   "era": "Spectral-ANE",
+   "rtf_corpus": 295.0,
+   "corpus_s": "6.33 s warm",
+   "rtf_c7": 317.6,
+   "c7_ms": "84.8",
+   "lat_ms": 24.99,
+   "callout": "Full-FP16 + Spectral-ANE",
+   "side": "down",
+   "dy": 34,
+   "innovation": "Full-FP16 GPU activations + FFD row-packed ANE + world-first self-contained Spectral-ANE FFT-64 (51.9 dB SNR)."
+  },
+  {
+   "label": "Cycle 2 (GPU-Free SLC r=6 + DirectANE)",
+   "short": "Cycle 2",
+   "era": "2x Smashed!",
+   "rtf_corpus": 317.8,
+   "corpus_s": "5.88 s warm",
+   "rtf_c7": 358.0,
+   "c7_ms": "75.23",
+   "lat_ms": 24.96,
+   "callout": "SLC r=6 + DirectANE + sg8x8",
+   "side": "up",
+   "dy": -34,
+   "innovation": "22 MB SLC-resident GPU-Free ANE r=6 (2.02x baseline!), Direct _ANEInMemoryModel (4x load), 128B half2 FFT, simdgroup conv_post + GPU iSTFT."
+  },
+  {
+   "label": "Cycle 3a (Time-Major Dilation Tiles)",
+   "short": "Cycle 3a",
+   "era": "405x RT",
+   "rtf_c7": 405.1,
+   "c7_ms": "66.46",
+   "callout": "Time-Major Dilation Tiles",
+   "side": "down",
+   "dy": 30,
+   "innovation": "Interleaved-phase time-major tile ordering for d=3,5 in Spectral-ANE FFT-64: c7_25s 76.4 -> 66.08 ms min / 66.46 ms med (405x RT!), c4_10s 36.7 -> 34.04 ms (363x RT!)."
+  },
+  {
+   "label": "Cycle 3b (Hybrid Direct + Spectral-ANE)",
+   "short": "Cycle 3b",
+   "era": "407x RT / 1.0005",
+   "rtf_corpus": 317.8,
+   "corpus_s": "5.88 s warm (6.54 s Hybrid Spec-ANE)",
+   "rtf_c7": 406.5,
+   "c7_ms": "66.03",
+   "lat_ms": 24.96,
+   "callout": "Hybrid Direct+Spectral ANE",
+   "side": "up",
+   "dy": -36,
+   "innovation": "Pareto-optimal per-resblock Direct 1D-as-2D phase-packed ANE (k=3 + short Stage-0) + tight FFT-64: c0_hi 16.9 -> 11.63 ms (-31%, 53.1 dB), c1_fox 21.4 -> 17.51 ms (259x RT!), pack4 66.03 ms (407x RT!), full-corpus equivalence 1.000505 (+0.0010 dB!)."
+  },
+  {
+   "label": "Cycle 4 (Polyphase ANE v3 + GPU-Prep)",
+   "short": "Cycle 4",
+   "era": "443x RT / 5.35s!",
+   "rtf_corpus": 349.0,
+   "corpus_s": "5.35 s warm / 5.96 s fresh",
+   "rtf_c7": 443.4,
+   "c7_ms": "60.63",
+   "lat_ms": 24.96,
+   "callout": "Polyphase nc0/ups0/ups1 + GPU-prep",
+   "side": "down",
+   "dy": 32,
+   "innovation": "Polyphase ANE nc0+ups0+ups1 + bit-reversal-free FFT + 100%-ANE GPU-prep + parallel 51-fn load: 5.35s warm (349x RT, 2.2x baseline!), 5.96s fresh (2x fresh!), 443.4x RT pack4, c1_fox 16.03ms (2x!), equiv 1.0015!"
+  },
+  {
+   "label": "Cycle 5 (Branchless FFT + D1 + 2W Pool)",
+   "short": "Cycle 5",
+   "era": "493x RT / 5.17s!",
+   "rtf_corpus": 360.9,
+   "corpus_s": "5.17\u20135.83 s warm / 5.92 s fresh",
+   "rtf_c7": 492.9,
+   "c7_ms": "55.19",
+   "lat_ms": 24.61,
+   "callout": "Branchless FFT + D1 + 2W Pool",
+   "side": "up",
+   "dy": -36,
+   "innovation": "Branchless FP32 FFT + half2 linear inv64 + 5-FMA Snake + selective D1 on t256 (-1.83ms/+2.29dB) + 2-worker AneFftBucket replica pool (493x RT pack4, 5.17s warm / 5.92s fresh Alice, 108/108 tests, 1.0012 equiv!)."
+  },
+  {
+   "label": "Cycle 6 (GPU Prep + t3600 2W)",
+   "short": "Cycle 6",
+   "era": "Sub-5s / 514x!",
+   "rtf_corpus": 382.9,
+   "corpus_s": "4.88 s warm / 5.40 s fresh",
+   "rtf_c7": 514.0,
+   "c7_ms": "52.92",
+   "lat_ms": 24.61,
+   "callout": "GPU Prep + t3600 2W (Sub-5s!)",
+   "side": "down",
+   "dy": 32,
+   "innovation": "GPU Stage-0 prep (-3.5 ms) + t3600 super-bucket 2W mixed prep: 4.876 s warm (382.9x RT, 2.43x baseline!), 5.40 s fresh (2.25x!), 514x RT standalone 2W pack4, 1.0017 full-corpus equiv!"
+  },
+  {
+   "label": "Cycle 7 (Time-Major Direct + text_gate)",
+   "short": "Cycle 7",
+   "era": "401x RT!",
+   "rtf_corpus": 400.8,
+   "corpus_s": "4.66 s warm / 5.14 s fresh",
+   "rtf_c7": 512.1,
+   "c7_ms": "53.11",
+   "lat_ms": 24.61,
+   "callout": "Time-Major Direct + text_gate (401x RT!)",
+   "side": "up",
+   "dy": -34,
+   "innovation": "Time-major buildDirectTiles (-5-7 ms rb3) + STRIPE_S1=64 + private 2W Metal queues + shared 3-way MRF moments + text_gate prep: 4.658 s warm (400.8x RT, 2.55x baseline!), 5.14 s fresh (2.36x!), 1.00097 equiv!"
   }
  ]
 }

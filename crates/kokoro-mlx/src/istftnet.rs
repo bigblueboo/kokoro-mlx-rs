@@ -190,6 +190,15 @@ impl Conv1d {
         };
         Ok(Self { w, b, stride: self.stride, padding: self.padding, dilation: self.dilation })
     }
+
+    pub fn as_dtype(&self, dt: Dtype) -> Result<Self> {
+        let w = materialize(self.w.as_dtype(dt)?)?;
+        let b = match &self.b {
+            Some(b) => Some(materialize(b.as_dtype(dt)?)?),
+            None => None,
+        };
+        Ok(Self { w, b, stride: self.stride, padding: self.padding, dilation: self.dilation })
+    }
 }
 
 /// Weight-normed `nn.ConvTranspose1d` (groups = 1) on NLC input.
@@ -357,6 +366,17 @@ impl StyleBank {
         ensure!(s.ndim() == 2 && s.shape()[0] == 1 && s.shape()[1] == self.w.shape()[0], "style must be [1, {}], got {:?}", self.w.shape()[0], s.shape());
         Ok(ops::matmul(s, &self.w)?.add(&self.b)?.reshape(&[-1])?)
     }
+
+    /// Batched style projection: `ss` (`B` x `[1, 128]`) -> `Vec<[N]>` via ONE matmul.
+    pub fn project_batch(&self, ss: &[Array]) -> Result<Vec<Array>> {
+        if ss.len() == 1 {
+            return Ok(vec![self.project(&ss[0])?]);
+        }
+        let refs: Vec<&Array> = ss.iter().collect();
+        let s_all = ops::concatenate(&refs, 0)?; // [B, 128]
+        let p_all = ops::matmul(&s_all, &self.w)?.add(&self.b)?; // [B, N]
+        Ok((0..ss.len() as i32).map(|i| p_all.index(i)).collect())
+    }
 }
 
 /// `AdainResBlk1d` (StyleTTS2): LeakyReLU(0.2), optional 2x upsample (nearest on the shortcut,
@@ -371,6 +391,7 @@ pub struct AdainResBlk1d {
     pool: Option<DepthwiseUp2>,
     /// `conv1x1` weight as `[in, out]` (fast path: a plain matmul)
     sc_wt: Option<Array>,
+    sc_wt_f16: Option<Array>,
     /// fast path: `conv1` weight with its input channels zero-padded to a multiple of 16 (MLX's
     /// implicit-GEMM conv needs it; 514 / 1090 otherwise take the explicit-unfold path)
     conv1_wp: Array,
@@ -378,6 +399,8 @@ pub struct AdainResBlk1d {
     /// `conv2`, `[6, in, out]` (`adain::winograd_weights`)
     wino1: Array,
     wino2: Array,
+    wino1_f16: Array,
+    wino2_f16: Array,
 }
 
 impl AdainResBlk1d {
@@ -392,14 +415,25 @@ impl AdainResBlk1d {
             }
             None => None,
         };
+        let sc_wt_f16 = match &sc_wt {
+            Some(a) => Some(materialize(a.as_dtype(Dtype::Float16)?)?),
+            None => None,
+        };
         let conv1 = Conv1d::load_wn(w, &p("conv1"), 1, 1, 1)?;
         let cin = conv1.w.shape()[2];
         let conv1_wp = materialize(ops::pad(&conv1.w, &[(0, 0), (0, 0), (0, (16 - cin % 16) % 16)], None, None)?)?;
         let conv2 = Conv1d::load_wn(w, &p("conv2"), 1, 1, 1)?;
+        let wino1 = crate::adain::winograd_weights(&conv1_wp)?;
+        let wino2 = crate::adain::winograd_weights(&conv2.w)?;
+        let wino1_f16 = materialize(wino1.as_dtype(Dtype::Float16)?)?;
+        let wino2_f16 = materialize(wino2.as_dtype(Dtype::Float16)?)?;
         Ok(Self {
             sc_wt,
-            wino1: crate::adain::winograd_weights(&conv1_wp)?,
-            wino2: crate::adain::winograd_weights(&conv2.w)?,
+            sc_wt_f16,
+            wino1,
+            wino2,
+            wino1_f16,
+            wino2_f16,
             conv1_wp,
             norm1: AdaIN1d::load(w, &p("norm1"))?,
             norm2: AdaIN1d::load(w, &p("norm2"))?,
@@ -434,8 +468,15 @@ impl AdainResBlk1d {
 
     /// `forward_with`, the AdaIN styles taken from a `StyleBank` projection when `proj` is given.
     pub fn forward_with_bank(&self, k: Option<&AdainKernels>, x: &Array, s: &Array, proj: Option<&Array>) -> Result<Array> {
+        self.forward_with_bank_f16(k, x, s, proj, false)
+    }
+
+    /// `forward_with_bank`, optionally running the Winograd & shortcut GEMMs in `Float16` (using
+    /// the precomputed `wino1_f16`, `wino2_f16`, `sc_wt_f16` weights while keeping AdaIN & output
+    /// accumulation in `Float32`).
+    pub fn forward_with_bank_f16(&self, k: Option<&AdainKernels>, x: &Array, s: &Array, proj: Option<&Array>, use_f16: bool) -> Result<Array> {
         match k {
-            Some(k) => self.forward_fast_bank(k, x, s, proj),
+            Some(k) => self.forward_fast_bank_f16(k, x, s, proj, use_f16),
             None => self.forward(x, s),
         }
     }
@@ -453,19 +494,149 @@ impl AdainResBlk1d {
     }
 
     fn forward_fast_bank(&self, k: &AdainKernels, x: &Array, s: &Array, proj: Option<&Array>) -> Result<Array> {
+        self.forward_fast_bank_f16(k, x, s, proj, false)
+    }
+
+    fn forward_fast_bank_f16(&self, k: &AdainKernels, x: &Array, s: &Array, proj: Option<&Array>, use_f16: bool) -> Result<Array> {
         let pool = self.pool.as_ref().map(|p| PoolTaps { w0: &p.w0, w1: &p.w1, w2: &p.w2, b: &p.b });
         // both k = 3 convs as Winograd F(4, 3): input transform fused into the AdaIN kernel,
         // output transform into the next consumer (`wino_out` / `combine`)
         let rows = x.shape()[1] * if self.pool.is_some() { 2 } else { 1 };
         let a = k.adain_act_wino(x, &self.norm1.style_in(s, proj)?, 200, pool, self.conv1_wp.shape()[2], true)?;
-        let r = k.wino_out(&ops::matmul(&a, &self.wino1)?, rows)?;
+        let m1 = if use_f16 {
+            ops::matmul(&a.as_dtype(Dtype::Float16)?, &self.wino1_f16)?.as_dtype(Dtype::Float32)?
+        } else {
+            ops::matmul(&a, &self.wino1)?
+        };
+        let r = k.wino_out(&m1, rows)?;
         let a = k.adain_act_wino(&r, &self.norm2.style_in(s, proj)?, 200, None, r.shape()[2], true)?;
-        let m = ops::matmul(&a, &self.wino2)?;
+        let m = if use_f16 {
+            ops::matmul(&a.as_dtype(Dtype::Float16)?, &self.wino2_f16)?.as_dtype(Dtype::Float32)?
+        } else {
+            ops::matmul(&a, &self.wino2)?
+        };
         let b2 = self.conv2.b.as_ref().context("conv2 bias")?;
-        match (&self.sc_wt, &self.conv1x1) {
-            (Some(wt), Some(c)) => k.combine_wino(&m, b2, &ops::matmul(x, wt)?, c.b.as_ref(), self.pool.is_some(), Some(rows)),
+        match (&self.sc_wt, &self.sc_wt_f16, &self.conv1x1) {
+            (Some(wt), Some(wt16), Some(c)) => {
+                let sc = if use_f16 {
+                    ops::matmul(&x.as_dtype(Dtype::Float16)?, wt16)?.as_dtype(Dtype::Float32)?
+                } else {
+                    ops::matmul(x, wt)?
+                };
+                k.combine_wino(&m, b2, &sc, c.b.as_ref(), self.pool.is_some(), Some(rows))
+            }
             _ => k.combine_wino(&m, b2, x, None, self.pool.is_some(), Some(rows)),
         }
+    }
+
+    /// Variable-length batched Winograd forward pass with ZERO padding and ZERO cross-utterance
+    /// leakage: each utterance runs its own exact InstanceNorm/AdaIN/LeakyReLU/Winograd input
+    /// transform (`[6, S_i, C_in]`), then ALL `B` utterances concatenate along the tile axis for
+    /// ONE shared weight GEMM (`B`x fewer DRAM weight reads, `2B`x with `use_f16 = true`!).
+    pub fn forward_fast_bank_batch(
+        &self,
+        k: &AdainKernels,
+        xs: &[Array],
+        ss: &[Array],
+        projs: &[Option<&Array>],
+        use_f16: bool,
+    ) -> Result<Vec<Array>> {
+        let b_n = xs.len();
+        if b_n == 0 {
+            return Ok(vec![]);
+        }
+        if b_n == 1 && !use_f16 {
+            return Ok(vec![self.forward_fast_bank(k, &xs[0], &ss[0], projs[0])?]);
+        }
+        let up = if self.pool.is_some() { 2 } else { 1 };
+        let c1_pad = self.conv1_wp.shape()[2];
+
+        // 1. Per-utterance AdaIN1 + LeakyReLU + pool + Winograd input transform -> [6, S_i, C_in]
+        let mut rows = Vec::with_capacity(b_n);
+        let mut s_lens = Vec::with_capacity(b_n);
+        let mut a1s = Vec::with_capacity(b_n);
+        for i in 0..b_n {
+            let r = xs[i].shape()[1] * up;
+            let pool = self.pool.as_ref().map(|p| PoolTaps { w0: &p.w0, w1: &p.w1, w2: &p.w2, b: &p.b });
+            let a = k.adain_act_wino(&xs[i], &self.norm1.style_in(&ss[i], projs[i])?, 200, pool, c1_pad, true)?;
+            rows.push(r);
+            s_lens.push(a.shape()[1]);
+            a1s.push(a);
+        }
+        let a1_all = if b_n == 1 {
+            a1s.pop().unwrap()
+        } else {
+            let refs: Vec<&Array> = a1s.iter().collect();
+            ops::concatenate(&refs, 1)?
+        };
+        let m1_all = if use_f16 {
+            ops::matmul(&a1_all.as_dtype(Dtype::Float16)?, &self.wino1_f16)?.as_dtype(Dtype::Float32)?
+        } else {
+            ops::matmul(&a1_all, &self.wino1)?
+        };
+
+        // 2. Per-utterance wino_out1 + AdaIN2 + LeakyReLU + Winograd input transform2
+        let mut a2s = Vec::with_capacity(b_n);
+        let mut off = 0i32;
+        for i in 0..b_n {
+            let s_i = s_lens[i];
+            let m1_i = if b_n == 1 { m1_all.clone() } else { m1_all.index((.., off..off + s_i, ..)) };
+            off += s_i;
+            let r = k.wino_out(&m1_i, rows[i])?;
+            let a2 = k.adain_act_wino(&r, &self.norm2.style_in(&ss[i], projs[i])?, 200, None, r.shape()[2], true)?;
+            a2s.push(a2);
+        }
+        let a2_all = if b_n == 1 {
+            a2s.pop().unwrap()
+        } else {
+            let refs: Vec<&Array> = a2s.iter().collect();
+            ops::concatenate(&refs, 1)?
+        };
+        let m2_all = if use_f16 {
+            ops::matmul(&a2_all.as_dtype(Dtype::Float16)?, &self.wino2_f16)?.as_dtype(Dtype::Float32)?
+        } else {
+            ops::matmul(&a2_all, &self.wino2)?
+        };
+
+        // 3. Batched 1x1 shortcut GEMM (if present) + per-utterance combine_wino
+        let sc_all = match (&self.sc_wt, &self.sc_wt_f16) {
+            (Some(wt), Some(wt16)) => {
+                let x_all = if b_n == 1 {
+                    xs[0].clone()
+                } else {
+                    let refs: Vec<&Array> = xs.iter().collect();
+                    ops::concatenate(&refs, 1)?
+                };
+                let sc = if use_f16 {
+                    ops::matmul(&x_all.as_dtype(Dtype::Float16)?, wt16)?.as_dtype(Dtype::Float32)?
+                } else {
+                    ops::matmul(&x_all, wt)?
+                };
+                Some(sc)
+            }
+            _ => None,
+        };
+        let b2 = self.conv2.b.as_ref().context("conv2 bias")?;
+        let sc_b = self.conv1x1.as_ref().and_then(|c| c.b.as_ref());
+        let mut outs = Vec::with_capacity(b_n);
+        let mut s_off = 0i32;
+        let mut t_off = 0i32;
+        for i in 0..b_n {
+            let s_i = s_lens[i];
+            let t_i = xs[i].shape()[1];
+            let m2_i = if b_n == 1 { m2_all.clone() } else { m2_all.index((.., s_off..s_off + s_i, ..)) };
+            s_off += s_i;
+            let out = match &sc_all {
+                Some(sc) => {
+                    let sc_i = if b_n == 1 { sc.clone() } else { sc.index((.., t_off..t_off + t_i, ..)) };
+                    k.combine_wino(&m2_i, b2, &sc_i, sc_b, self.pool.is_some(), Some(rows[i]))?
+                }
+                None => k.combine_wino(&m2_i, b2, &xs[i], None, self.pool.is_some(), Some(rows[i]))?,
+            };
+            t_off += t_i;
+            outs.push(out);
+        }
+        Ok(outs)
     }
 }
 
@@ -697,7 +868,7 @@ impl AdaINResBlock1 {
         let fft = self.fft.as_ref().context("fft path not enabled")?;
         let mut part = match part {
             Some(p) => p,
-            None => kern.partials(x)?,
+            None => kern.partials_act(x)?,
         };
         let mut x = x.clone();
         let t = x.shape()[1];
@@ -1209,6 +1380,9 @@ pub struct Generator {
     conv_post32: Conv1d,
     /// fused FFT-convolution kernels; `Some` when the fast path is enabled
     pub fft: Option<FftKernels>,
+    /// fast path activation & weight dtype (`Float32` default; `Float16` halves generator DRAM traffic)
+    fast_dtype: Dtype,
+    ups_f16: Vec<Array>,
     /// fast path: build the source branch (harmonic source, STFT, both stages' noise convs and
     /// `noise_res`) on a second GPU stream (R3.7 experiment; off by default)
     side_stream: bool,
@@ -1261,6 +1435,8 @@ impl Generator {
             conv_post: Conv1d::load_wn(w, &format!("{p}.conv_post"), 1, 3, 1)?,
             conv_post32: Conv1d::load_wn(w, &format!("{p}.conv_post"), 1, 3, 1)?.padded_out(16)?,
             fft: None,
+            fast_dtype: Dtype::Float32,
+            ups_f16: vec![],
             side_stream: false,
         };
         for i in 0..2 {
@@ -1330,6 +1506,12 @@ impl Generator {
             }
         }
         self.fft = Some(FftKernels::new()?);
+        self.fast_dtype = if dtype == Dtype::Float16 { Dtype::Float16 } else { Dtype::Float32 };
+        if dtype == Dtype::Float16 {
+            self.ups_f16 = self.ups.iter().map(|u| materialize(u.w.as_dtype(Dtype::Float16)?)).collect::<Result<_>>()?;
+        } else {
+            self.ups_f16.clear();
+        }
         Ok(())
     }
 
@@ -1383,6 +1565,11 @@ impl Generator {
     /// Fast path: build the source branch on a second GPU stream so that it can overlap the
     /// decoder front end and stage 0 (R3.7 experiment, `docs/perf/ACOUSTIC_LOG.md`; off by
     /// default). Ignored while tracing.
+    /// Whether the fast path is configured for `Float16` operands.
+    pub fn is_fast_f16(&self) -> bool {
+        self.fast_dtype == Dtype::Float16
+    }
+
     pub fn set_side_stream(&mut self, on: bool) {
         self.side_stream = on;
     }
@@ -1390,6 +1577,8 @@ impl Generator {
     /// Back to the reference path: drops the kernels and every resblock's frequency-domain weights.
     pub fn disable_fft(&mut self) {
         self.fft = None;
+        self.fast_dtype = Dtype::Float32;
+        self.ups_f16.clear();
         for rb in self.resblocks.iter_mut().chain(self.noise_res.iter_mut()) {
             rb.fft = None;
         }
@@ -1437,7 +1626,10 @@ impl Generator {
     /// `noise_res[i](x, s)` on whichever path is enabled.
     pub fn noise_res_forward(&self, i: usize, x: &Array, s: &Array) -> Result<Array> {
         match &self.fft {
-            Some(k) => self.noise_res[i].forward_fft_out(k, x, s, None, None, None),
+            Some(k) => {
+                let x = if x.dtype() == self.fast_dtype { x.clone() } else { x.as_dtype(self.fast_dtype)? };
+                self.noise_res[i].forward_fft_out(k, &x, s, None, None, None)
+            }
             None => self.noise_res[i].forward(x, s),
         }
     }
@@ -1445,7 +1637,8 @@ impl Generator {
     /// Stage `i` multi-receptive-field fusion: mean of the three resblocks applied to `x`.
     pub fn mrf(&self, i: usize, x: &Array, s: &Array) -> Result<Array> {
         if let Some(k) = &self.fft {
-            return self.mrf_fast(k, i, x, s, None, k.partials(x)?, 0);
+            let x = if x.dtype() == self.fast_dtype { x.clone() } else { x.as_dtype(self.fast_dtype)? };
+            return self.mrf_fast(k, i, &x, s, None, k.partials_act(&x)?, 0);
         }
         let mut acc: Option<Array> = None;
         for j in 0..3 {
@@ -1473,12 +1666,18 @@ impl Generator {
     fn stage_fast(&self, k: &FftKernels, i: usize, x: &Array, activated: bool, xs: &Array, s: &Array, proj: Option<&Array>, trace: &mut Trace) -> Result<(Array, bool)> {
         let up = &self.ups[i];
         let xa = if activated { x.clone() } else { leaky_relu(x, 0.1)? };
-        let ym = ops::matmul(&xa, &up.w)?;
+        let ym = if self.fast_dtype == Dtype::Float16 {
+            let xa16 = if xa.dtype() == Dtype::Float16 { xa } else { xa.as_dtype(Dtype::Float16)? };
+            ops::matmul(&xa16, &self.ups_f16[i])?
+        } else {
+            ops::matmul(&xa, &up.w)?
+        };
         let last = i == self.ups.len() - 1;
-        let (xu, part) = k.ups_epilogue(&ym, &up.b, xs, up.k / up.stride, up.stride, up.padding, last)?;
+        let (xu, part) = k.ups_epilogue_dtype(&ym, &up.b, xs, up.k / up.stride, up.stride, up.padding, last, self.fast_dtype)?;
         if trace.record {
             // the upsampled signal before `+ xs` is not materialised on this path
-            trace.stage(&format!("gen{i}_ups"), &self.upsample(i, x)?, Layout::Ncl)?;
+            let xf32 = if x.dtype() == Dtype::Float32 { x.clone() } else { x.as_dtype(Dtype::Float32)? };
+            trace.stage(&format!("gen{i}_ups"), &self.upsample(i, &xf32)?, Layout::Ncl)?;
         } else {
             trace.stage(&format!("gen{i}_ups"), &xu, Layout::Ncl)?;
         }
@@ -1497,14 +1696,19 @@ impl Generator {
     /// transposed conv's tap GEMM (`ups_epilogue`'s input).
     pub fn hybrid_taps(&self, i: usize, x: &Array, activated: bool) -> Result<Array> {
         let xa = if activated { x.clone() } else { leaky_relu(x, 0.1)? };
-        Ok(ops::matmul(&xa, &self.ups[i].w)?)
+        if self.fast_dtype == Dtype::Float16 {
+            let xa16 = if xa.dtype() == Dtype::Float16 { xa } else { xa.as_dtype(Dtype::Float16)? };
+            Ok(ops::matmul(&xa16, &self.ups_f16[i])?)
+        } else {
+            Ok(ops::matmul(&xa, &self.ups[i].w)?)
+        }
     }
 
     /// Fast path, stage `i` upsampling epilogue only: `(xu, part)` before the MRF.
     pub fn hybrid_ups_epilogue(&self, k: &FftKernels, i: usize, ym: &Array, xs: &Array) -> Result<(Array, Array)> {
         let up = &self.ups[i];
         let last = i == self.ups.len() - 1;
-        k.ups_epilogue(ym, &up.b, xs, up.k / up.stride, up.stride, up.padding, last)
+        k.ups_epilogue_dtype(ym, &up.b, xs, up.k / up.stride, up.stride, up.padding, last, self.fast_dtype)
     }
 
     /// Fast path, stage `i` MRF with sibling branch `cpu_branch` (0 = k=3, 1 = k=7) offloaded to
@@ -1526,7 +1730,8 @@ impl Generator {
     pub fn hybrid_mrf_finish(&self, k: &FftKernels, i: usize, cpu_branch: usize, r_cpu: &Array, r_other: &Array, pending_r2: PendingInv) -> Result<Array> {
         let last = i == self.ups.len() - 1;
         let lks = if last { 10 } else { 100 };
-        let (r0, r1) = if cpu_branch == 0 { (r_cpu, r_other) } else { (r_other, r_cpu) };
+        let r_cpu_cast = if r_cpu.dtype() == self.fast_dtype { r_cpu.clone() } else { r_cpu.as_dtype(self.fast_dtype)? };
+        let (r0, r1) = if cpu_branch == 0 { (&r_cpu_cast, r_other) } else { (r_other, &r_cpu_cast) };
         self.resblocks[i * 3 + 2].finish_fft_avg(k, pending_r2, Some((r0, r1, lks)))
     }
 
@@ -1536,7 +1741,7 @@ impl Generator {
     pub fn hybrid_join(&self, k: &FftKernels, i: usize, ym: &Array, xs: &Array, s: &Array, proj: Option<&Array>) -> Result<Array> {
         let up = &self.ups[i];
         let last = i == self.ups.len() - 1;
-        let (xu, part) = k.ups_epilogue(ym, &up.b, xs, up.k / up.stride, up.stride, up.padding, last)?;
+        let (xu, part) = k.ups_epilogue_dtype(ym, &up.b, xs, up.k / up.stride, up.stride, up.padding, last, self.fast_dtype)?;
         self.mrf_fast(k, i, &xu, s, proj, part, if last { 10 } else { 100 })
     }
 
@@ -1544,6 +1749,7 @@ impl Generator {
     pub fn hybrid_noise_gpu(&self, k: &FftKernels, i: usize, har: &Array, s: &Array, proj: Option<&Array>) -> Result<Array> {
         let har32 = ops::pad(har, &[(0, 0), (0, 0), (0, 10)], None, None)?;
         let xs = self.noise_convs32[i].forward(&har32)?;
+        let xs = if self.fast_dtype == Dtype::Float16 { xs.as_dtype(Dtype::Float16)? } else { xs };
         self.noise_res[i].forward_fft_out(k, &xs, s, proj, None, None)
     }
 
@@ -1571,14 +1777,16 @@ impl Generator {
     /// `post` with its LeakyReLU already applied.
     fn post_act(&self, x: &Array, trace: &mut Trace) -> Result<Array> {
         if self.fft.is_some() && !trace.record {
-            let x = self.conv_post32.forward(x)?;
+            let x32 = if x.dtype() == Dtype::Float32 { x.clone() } else { x.as_dtype(Dtype::Float32)? };
+            let x = self.conv_post32.forward(&x32)?;
             trace.stage("conv_post", &x, Layout::Ncl)?;
             let audio = self.stft.inverse_from_logits(&x)?;
             trace.stage("audio", &audio, Layout::Same)?;
             return Ok(audio);
         }
         let x = if self.fft.is_some() {
-            self.conv_post32.forward(x)?.index((.., .., 0..22))
+            let x32 = if x.dtype() == Dtype::Float32 { x.clone() } else { x.as_dtype(Dtype::Float32)? };
+            self.conv_post32.forward(&x32)?.index((.., .., 0..22))
         } else {
             self.conv_post.forward(x)?
         };
@@ -1621,6 +1829,7 @@ impl Generator {
                 let mut out = Vec::with_capacity(self.ups.len());
                 for i in 0..self.ups.len() {
                     let xs = self.noise_convs32[i].forward(&har32)?;
+                    let xs = if self.fast_dtype == Dtype::Float16 { xs.as_dtype(Dtype::Float16)? } else { xs };
                     trace.stage(&format!("gen{i}_noise_conv"), &xs, Layout::Ncl)?;
                     let xs = self.noise_res[i].forward_fft_out(k, &xs, s, proj, None, None)?;
                     trace.stage(&format!("gen{i}_x_source"), &xs, Layout::Ncl)?;
@@ -1693,7 +1902,10 @@ impl AdainResBlk1d {
         if let Some(a) = &self.sc_wt {
             f(a);
         }
-        for a in [&self.conv1_wp, &self.wino1, &self.wino2] {
+        if let Some(a) = &self.sc_wt_f16 {
+            f(a);
+        }
+        for a in [&self.conv1_wp, &self.wino1, &self.wino2, &self.wino1_f16, &self.wino2_f16] {
             f(a);
         }
     }
@@ -1738,6 +1950,9 @@ impl Generator {
         }
         for u in &self.ups {
             u.for_each_array(f);
+        }
+        for u in &self.ups_f16 {
+            f(u);
         }
         self.conv_post.for_each_array(f);
         self.conv_post32.for_each_array(f);

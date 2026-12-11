@@ -129,3 +129,24 @@ impl PagePool {
         Ok((buf, Some(view)))
     }
 }
+
+/// Create an MLX `Float16` array from raw IEEE-754 half-precision bits (`u16`).
+pub fn array_from_f16_bits(bits: &[u16], shape: &[i32]) -> Result<Array> {
+    let nelem: usize = shape.iter().try_fold(1usize, |acc, &d| {
+        if d < 0 { None } else { acc.checked_mul(d as usize) }
+    }).ok_or_else(|| anyhow::anyhow!("array_from_f16_bits: invalid shape {shape:?}"))?;
+    ensure!(bits.len() == nelem, "array_from_f16_bits: len {} != shape {:?} ({nelem})", bits.len(), shape);
+    // SAFETY: `bits` holds `nelem` contiguous IEEE-754 fp16 values (2 bytes each);
+    // `mlx_array_new_data` copies the buffer before returning, and `shape` has `shape.len()` dims.
+    let raw = unsafe {
+        mlx_sys::mlx_array_new_data(
+            bits.as_ptr() as *const std::ffi::c_void,
+            shape.as_ptr(),
+            shape.len() as i32,
+            mlx_sys::mlx_dtype__MLX_FLOAT16,
+        )
+    };
+    ensure!(!raw.ctx.is_null(), "array_from_f16_bits: MLX could not create array");
+    // SAFETY: `raw` is a newly created, owned `mlx_array` handle.
+    Ok(unsafe { Array::from_ptr(raw) })
+}

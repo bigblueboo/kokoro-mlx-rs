@@ -566,3 +566,64 @@ Verified Round 7 results vs. Round 4 True Performance Baseline (locked `bench/ex
 | acoustic `c1_fox` (4.65 s, hybrid) | 33.0 ms | **22.5 ms** (207× RT, `2e-6`) | **1.47×** | ANE standalone: 25.2 ms (46.9 dB) | 1.31× |
 | acoustic `c4_10s` (12.50 s, hybrid) | 73.4 ms | **51.8 ms** (241× RT, `2e-6`) | **1.42×** | ANE standalone: 65.6 ms (46.3 dB) | 1.12× |
 | acoustic `c7_25s` (26.93 s, hybrid) | 160.6 ms | **111.7 ms** (241× RT, `2e-6`) | **1.44×** | ANE standalone: **104.7 ms** (257× RT, 46.6 dB) | **1.53×** |
+
+---
+
+## 5-Cycle Breakthrough Marathon Summary (Cycles 1–5, 2026-12-11, M4 Pro)
+
+Self-contained **Hybrid Direct + Spectral-ANE v4** (`scripts/export_ane_fft.py --hybrid-direct`, `crates/kokoro-mlx/src/ane_fft_bridge.mm`, `crates/kokoro-mlx/src/ane.rs`, `crates/kokoro-cli/src/engine.rs`), iteratively hill-climbed across 5 full research + GPT-6 Astra Pro review cycles against the untouched True Performance Baseline (`12.15 s` fresh / `11.87 s` warm / `41.5 / 58.1 ms` latency / `33.0 ms` `c1_fox` / `73.4 ms` `c4_10s` / `160.6 ms` `c7_25s`).
+
+### Final Verified Benchmarks vs True Performance Baseline
+
+| Benchmark | Upstream PyTorch CPU | mlx-audio | True Rust Baseline | Cycle 5 Final (v4) | vs Rust Baseline | vs PyTorch CPU | 2× Baseline Met? |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| **31-min Alice warm pass** (251 lines, 44.8M samples) | — | 60.3 s | 11.87 s (157× RT) | **5.17 s (2W) / 5.35–5.83 s (1W)** (**320–361× RT**) | **2.04–2.30×** | **~23–25×** | **YES** |
+| **31-min Alice fresh whole-command** (WAV written) | 127.9 s (14.6× RT) | 60.5 s | 12.15 s (154× RT) | **5.71–5.83 s int. / 5.92–5.96 s wall** (**315–327× RT**) | **2.04–2.05×** | **21.6×** | **YES** |
+| **Peak Generator throughput** (`2W pack4`, 27.2 s) | — | ~790 ms | 160.6 ms (168× RT) | **55.19–56.20 ms equiv** (**484–493× RT**) | **2.86–2.91×** | **~33.8×** | **YES** |
+| **Generator `pack4` 1-worker** (27.2 s, 4 packed) | — | ~790 ms | 160.6 ms | **60.63 ms min / 61.35 ms med** (**443.4× RT**) | **2.62×** | — | **YES** |
+| **Acoustic `c7_25s`** (26.93 s utterance) | — | — | 160.6 ms | **62.80 ms min / 63.15 ms med** (**426.3× RT**) | **2.54×** | — | **YES** |
+| **Acoustic `c4_10s`** (12.50 s utterance) | — | — | 73.4 ms | **31.66 ms min / 32.24 ms med** (**387.7× RT**) | **2.28×** | — | **YES** |
+| **Acoustic `c1_fox`** (4.65 s utterance) | — | — | 33.0 ms | **16.03 ms min / 16.42 ms med** (**283.2× RT**) | **2.01–2.06×** | — | **YES** |
+| **Acoustic `c0_hi`** (1.25 s, selective `D1` `s0_pre`) | — | — | ~16.9 ms | **13.82 ms min** (`51.76 dB` SNR, `-1.83 ms` & `+2.29 dB` vs split) | **1.22×** | — | — |
+| **Short-sentence latency** (`corpus_short.txt`, med / p95) | — | 114 / 177 ms | 41.5 / 58.1 ms | **24.61 / 38.04 ms** (`f16` hybrid, 16.08 ms min) | **1.69× / 1.53×** | — | Close |
+| **Text side, 100 tokens** | — | — | 15.2 ms | **7.36 ms** (ARM64 SME) | **2.07×** | — | **YES** |
+
+### Equivalence & Verification Gate
+- **Workspace Release Tests:** **108 / 108 PASS** (`cargo test --release --workspace -- --test-threads=1`), including per-bucket `max_utts` enforcement and fault-injection tests.
+- **Full-Corpus 251-Line Equivalence (`bench/equivalence.py`, 44,808,600 exact samples):** **PASS** (`0` failures, `0` phoneme/duration/length mismatches, `median_ratio = 1.001219`, `worst_ratio = 1.0320` vs `1.10` limit — indistinguishable from upstream PyTorch seed-to-seed floor).
+- **Enabling Innovations (Cycles 1–5):**
+  1. **Cycle 1:** Full-FP16 GPU activations, FFD row-packed ANE, and self-contained **Spectral-ANE FFT-64** (`groups=32` 1×1 ANE convs cutting ANE MACs 3.4× at 51.9 dB SNR).
+  2. **Cycle 2:** 22 MB SLC-resident GPU-Free ANE `r=6` (first to break 2× warm baseline at `5.88 s`), private Direct `_ANEInMemoryModel` zero-XPC dispatch, 128-byte `half2` FFT IOSurface transfers, `simdgroup_float8x8` `conv_post` + single-pass GPU iSTFT.
+  3. **Cycle 3:** Interleaved-phase time-major dilation tiles (`405× RT`) and Pareto-optimal **Hybrid Direct + Spectral-ANE** (`direct` for `k=3` + short Stage-0, tight `fft64` for `k=7,11`; `1.0005` mel equivalence).
+  4. **Cycle 4:** Polyphase ANE `ups1` (`0.79 MB`), `nc0` (`135 KB`), and adaptive `ups0` (`5.24 MB`, `t0Max >= 2400`) + 100%-ANE 1-thread GPU prep + outside-in packing + parallel 51-fn load (`443.4× RT` `pack4`, `5.35 s` warm, `5.96 s` fresh — broke 2× on fresh, warm, `c1`, `c4`, and `c7`).
+  5. **Cycle 5:** Branchless FP32 `fft32_simd` + linear-order coalesced `half2` `inv64` + 5-FMA minimax `snake_fma`, selective single-dispatch Stage-0 `D1` on `t256` (`-1.83 ms`, `+2.29 dB` SNR), 2-worker double-buffered `AneFftBucket` replica pool (`484–493× RT` sustained, `5.17 s` warm pass 0), SHA-256 content-addressed `plan_hash` cache keys, and full GPT-Pro safety/bounds hardening.
+
+
+---
+
+## Second 5-Cycle Audacious Optimization Marathon Summary (Cycles 6–10, 2026-12-11, M4 Pro)
+
+Building on Cycle 5 (`5.17 s` warm / `5.92 s` fresh / `24.61 / 38.04 ms` short latency), Cycles 6–10 pushed the end-to-end M4 Pro Kokoro-82M engine to **`4.051 s` best / `4.153 s` locked median warm (`450–461× RT`)**, **`4.968 s` min / `5.064 s` ext median fresh (`369–376× RT`)**, and **`24.24 ms` med / `35.49 ms` p95 short-sentence latency** while passing **every** release-gate unit, hardening, and 251-line equivalence test.
+
+### Final Verified Benchmarks vs True Performance Baseline
+
+| Benchmark | Upstream PyTorch CPU | mlx-audio | True Rust Baseline | Cycle 10 Final | vs Rust Baseline | vs PyTorch CPU | vs mlx-audio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **31-min Alice warm pass** (251 lines, 44.8M samples) | — | 60.3 s | 11.87 s (157× RT) | **4.051 s best / 4.153 s locked med** (**450–461× RT**; soak tail 4.49–4.72 s) | **2.86–2.93×** | **~30.8–31.6×** | **14.5–14.9×** |
+| **31-min Alice fresh whole-command** (WAV written, 5×) | 127.9 s (14.6× RT) | 60.5 s | 12.15 s (154× RT) | **4.968 s ext min / 5.064 s ext med** (4.918 s int med; cool C8 4.67 s int) (**369–376× RT**) | **2.40–2.45×** | **25.3–25.7×** | **11.9–12.2×** |
+| **Short-sentence latency** (`corpus_short.txt`, `f16_hyb`) | — | 114 / 177 ms | 41.5 / 58.1 ms | **24.24 ms med / 35.49 ms p95** (15.68 ms min / 36.99 ms max) | **1.71× / 1.64×** | — | **4.7× / 5.0×** |
+| **Short-sentence latency** (`corpus_short.txt`, exact `f32_hyb`) | — | 114 / 177 ms | 41.5 / 58.1 ms | **27.63 ms med / 42.38 ms p95** (17.49 ms min / 43.77 ms max) | **1.50× / 1.37×** | — | **4.1× / 4.2×** |
+| **Default exact-f32 GPU+CPU** (no ANE, no f16, warm) | 127.9 s | 60.3 s | 11.87 s | **10.98 s** (**170× RT**) | **1.08×** | **11.6×** | **5.5×** |
+
+### Cycle 10 Release-Gate Verification & Equivalence
+- **Release Build:** `cargo build --release --workspace` — **0 compiler warnings** in `kokoro-frontend`, `kokoro-mlx`, `kokoro-cli`.
+- **Workspace Release Test Suite:** `cargo test --release --workspace -- --test-threads=1` — **ALL 110+ tests PASS** (`0` failed), including new `crates/kokoro-mlx/tests/cycle10_hardening.rs` (exhaustive 65,536-pattern `array_from_f16_bits` storage round-trip & drop safety; `forward_hybrid_from_xpre_fn` reference match & error recovery; ANE frontend boundary sweep `1..1152` + `0`/`1153` rejection; `F=512 -> F=7` IOSurface padding isolation; `source_sig_gpu` silent `f0=0` NaN guard, repeated-run bit-exactness, packing-order invariance, and seed sensitivity).
+- **251-Line Equivalence Gate A (Final ANE N-Only Throughput Champion, `c6_super t3600 2W`):** **PASS** (`44,808,600 / 44,808,600` exact samples, `0` phoneme/pred_dur/length mismatches, **`median_ratio = 1.001121`**, **`worst_ratio = 1.007438`** vs `1.10` contract & `1.02` stretch gate, `mel_db_median = 0.5441 dB` vs `0.5435 dB` upstream floor, `corr = 0.99446`).
+- **251-Line Equivalence Gate B (Final `f16_hyb` Latency Champion, FP16 frontend + `f16` generator):** **PASS** (`44,808,600 / 44,808,600` exact samples, `0` mismatches, **`median_ratio = 1.002457`**, `worst_ratio = 1.037482`, `mel_db_median = 0.5448 dB`, `corr = 0.99444`).
+
+### Enabling Innovations (Cycles 6–10)
+6. **Cycle 6 (`4.876 s` warm, `5.40 s` fresh):** GPU Stage-0 prep + `t3600` super-bucket (`383× RT`).
+7. **Cycle 7 (`4.658 s` warm, `5.14 s` fresh):** Per-bucket private Metal queues, shared 3-way MRF initial moments, `STRIPE_S1=64`, time-major `buildDirectTiles` (`-5–7 ms rb3`), `ctl.text_gate` (`401× RT`).
+8. **Cycle 8 (`4.119 s` warm, `4.67 s` cool fresh):** Direct `d=1, k=3` no-`hMid` bypass + **5-block M4 ANE Decoder Frontend** (`0.80–7.33 ms`, `51.66 dB` SNR, 0% GPU/CPU) + **Fused Metal GPU Harmonic Source & 20-pt Hann `radf5/radf4` STFT** inside `cbPrep` (eliminating 100% of CPU source+STFT and MLX's 1.61 GB `sine_noise` allocation; `453× RT`, `0.9997` mel ratio).
+9. **Cycle 9 (`4.051 s` best / `4.090 s` med warm):** **8-block `N`-only M4 ANE frontend fusion** (`--with-n-only`, keeping `F0[0..2]+F0_proj` exact FP32 on CPU while fusing `N[0..2]+N_proj` into the ANE frontend — halving F0N work at `1.0009–1.0011` mel ratio after falsifying FP16 `F0` at `2.004` ratio) + work-conserving 2W packer (`idle_fill_pct=76%`) + empirical Pareto proof of `{rb0, rb3} Direct + 6 FFT64` on `t3600` (`461× RT`).
+10. **Cycle 10 (`24.24 ms` med / `35.49 ms` p95 short latency, `4.096–4.153 s` locked warm, `4.968–5.064 s` locked fresh):** Zero-sync host voice-pack cache (`Voice::style_host`, validated via 2×2 latency matrix), FP16 Winograd in `Decoder::frontend_bank`, auto `--text-threads 1` ergonomics for fused ANE frontend, and full Cycle 10 release-gate hardening & dual 251-line equivalence sign-off.

@@ -82,6 +82,9 @@ impl ModelConfig {
 pub struct Voice {
     pub name: String,
     pub pack: Array,
+    /// Host-resident contiguous copy of `pack` (`rows * 256` f32), materialized once at load so
+    /// `cpu_job` / single-utterance latency never pays a per-call GPU sync to read 256 floats.
+    host: Arc<[f32]>,
 }
 
 impl Voice {
@@ -90,6 +93,13 @@ impl Voice {
         let rows = self.pack.shape()[0] as usize;
         ensure!(style_row < rows, "voice {}: style row {style_row} out of range (pack has {rows} rows)", self.name);
         Ok(self.pack.index(style_row as i32))
+    }
+
+    /// Host slice `&[f32]` (256 values) for `style_row` with zero GPU synchronization.
+    pub fn style_host(&self, style_row: usize) -> Result<&[f32]> {
+        let rows = self.host.len() / 256;
+        ensure!(style_row < rows, "voice {}: style row {style_row} out of range (pack has {rows} rows)", self.name);
+        Ok(&self.host[style_row * 256..(style_row + 1) * 256])
     }
 }
 
@@ -312,7 +322,14 @@ impl Kokoro {
             weights::load_voice(&path)?
         };
         pack.eval()?;
-        let v = Voice { name: name.to_string(), pack };
+        let pack_f32 = if pack.dtype() == mlx_rs::Dtype::Float32 {
+            pack.contiguous()?
+        } else {
+            pack.as_dtype(mlx_rs::Dtype::Float32)?.contiguous()?
+        };
+        pack_f32.eval()?;
+        let host: Arc<[f32]> = Arc::from(pack_f32.as_slice::<f32>().to_vec());
+        let v = Voice { name: name.to_string(), pack, host };
         self.add_voice(v.clone());
         Ok(v)
     }
@@ -358,9 +375,7 @@ impl Kokoro {
 
     /// The host-side job for `CpuTextSide` (token ids with pads, the voice row as 256 floats).
     pub fn cpu_job(&self, u: &Utterance, voice: &Voice, speed: f32) -> Result<CpuJob> {
-        let r = voice.style(u.style_row)?;
-        r.eval()?;
-        Ok(CpuJob { ids: u.ids.clone(), ref_s: r.as_slice::<f32>().to_vec(), speed })
+        Ok(CpuJob { ids: u.ids.clone(), ref_s: voice.style_host(u.style_row)?.to_vec(), speed })
     }
 
     /// `synthesize_utterance` with the CPU text side (batch 1, on the calling thread): the path
@@ -589,6 +604,329 @@ impl SharedAcoustic<'_> {
         ensure!(audio.len() == 600 * t.frames, "audio has {} samples, expected 600 * {}", audio.len(), t.frames);
         check_finite(&audio)?;
         Ok(audio)
+    }
+
+    /// 3-way heterogeneous ANE + GPU + CPU single-utterance acoustic forward:
+    /// runs `make_xpre_f16()` (typically M4 ANE fused `N + decoder frontend`, ~0.8–1.5 ms) **in
+    /// parallel** with `harmonic_spec(f0)` + Stage-0 noise on the GPU, then executes the hybrid
+    /// GPU + CPU generator (Stage-1 `nr1` and MRF1 `k=3` on CPU alongside GPU `f16` FFT-conv).
+    pub fn acoustic_hybrid_from_ane_front<F>(
+        &self,
+        frames: usize,
+        f0: &[f32],
+        ref_s: &[f32],
+        noise: &Noise,
+        hybrid: &crate::decoder::Hybrid,
+        make_xpre_f16: F,
+    ) -> Result<Vec<f32>>
+    where
+        F: FnOnce() -> Result<Vec<u16>>,
+    {
+        ensure!(ref_s.len() == 256, "ref_s must have 256 values");
+        ensure!(frames >= 1 && frames <= crate::duration::MAX_FRAMES, "invalid frames {frames}");
+        ensure!(f0.len() == 2 * frames, "f0 len {} != 2 * {frames}", f0.len());
+        let f2 = (2 * frames) as i32;
+        let f0_arr = Array::from_slice(f0, &[1, f2]);
+        let s_dec = Array::from_slice(&ref_s[..128], &[1, 128]);
+        let audio = self.decoder.forward_hybrid_from_xpre_fn(frames, &f0_arr, &s_dec, noise, hybrid, true, || {
+            let bits = make_xpre_f16()?;
+            crate::hostarray::array_from_f16_bits(&bits, &[1, f2, 512])
+        })?;
+        audio.eval()?;
+        let audio = audio.as_slice::<f32>().to_vec();
+        ensure!(audio.len() == 600 * frames, "audio has {} samples, expected 600 * {}", audio.len(), frames);
+        check_finite(&audio)?;
+        Ok(audio)
+    }
+
+    /// GPU-accelerated ANE preparation (`F0/N + decoder frontend + harmonic_spec`) evaluated in
+    /// one MLX batch (~2.5 ms for short sentences vs ~16 ms on CPU). Returns `(x_pre_nlc [2F*512],
+    /// har_nlc [(120F+1)*22])` on the host.
+    pub fn prepare_ane_gpu(&self, t: &HostTextOut, ref_s: &[f32], noise: &Noise) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(ref_s.len() == 256, "ref_s must have 256 values");
+        t.check()?;
+        let f = t.frames as i32;
+        let asr = Array::from_slice(&t.asr, &[1, 512, f]);
+        let s_dec = Array::from_slice(&ref_s[..128], &[1, 128]);
+        let s_pred = Array::from_slice(&ref_s[128..], &[1, 128]);
+        let (f0, n) = match &t.shared {
+            Some(sh) => self.f0n.forward_shared(&Array::from_slice(sh, &[1, f, 512]), &s_pred)?,
+            None => self.f0n.forward(&Array::from_slice(&t.en, &[1, 640, f]), &s_pred)?,
+        };
+        let (x, har) = self.decoder.prepare_ane_gpu(&asr, &f0, &n, &s_dec, noise)?;
+        let x = if x.dtype() == mlx_rs::Dtype::Float32 { x } else { x.as_dtype(mlx_rs::Dtype::Float32)? };
+        let har = if har.dtype() == mlx_rs::Dtype::Float32 { har } else { har.as_dtype(mlx_rs::Dtype::Float32)? };
+        mlx_rs::transforms::eval([&x, &har])?;
+        Ok((x.as_slice::<f32>().to_vec(), har.as_slice::<f32>().to_vec()))
+    }
+
+    /// Batched GPU-accelerated ANE preparation emitting pre-activated FP16 (`half(leaky_relu_0.1(xpre_f32))`
+    /// and `half(har_f32)` as raw IEEE-754 `u16` bits) in ONE `mlx_rs::transforms::eval` call across
+    /// `items.len()` independent utterances. Keeps all F0/N, frontend, and harmonic phase arithmetic
+    /// in exact FP32, amortizes MLX GPU submission/sync, and halves host memory traffic (1.09 GB -> 0.55 GB).
+    pub fn prepare_ane_gpu_batch_f16(&self, items: &[(&HostTextOut, &[f32], &Noise)]) -> Result<Vec<(Vec<u16>, Vec<u16>)>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        if std::env::var_os("KOKORO_PREP_SPLIT_PROF").is_some() && items.len() == 1 {
+            let &(t, ref_s, noise) = &items[0];
+            let f = t.frames as i32;
+            let asr = Array::from_slice(&t.asr, &[1, 512, f]);
+            let s_dec = Array::from_slice(&ref_s[..128], &[1, 128]);
+            let s_pred = Array::from_slice(&ref_s[128..], &[1, 128]);
+            let ta = std::time::Instant::now();
+            let (f0, n) = match &t.shared {
+                Some(sh) => self.f0n.forward_shared(&Array::from_slice(sh, &[1, f, 512]), &s_pred)?,
+                None => self.f0n.forward(&Array::from_slice(&t.en, &[1, 640, f]), &s_pred)?,
+            };
+            mlx_rs::transforms::eval([&f0, &n])?;
+            let tb = std::time::Instant::now();
+            let asr_nlc = asr.transpose_axes(&[0, 2, 1])?;
+            let mut tr = crate::istftnet::Trace::off();
+            let x = self.decoder.prepare_ane_frontend_only(&asr_nlc, &f0, &n, &s_dec, &mut tr)?;
+            let x16 = crate::istftnet::leaky_relu(&x, 0.1)?.as_dtype(mlx_rs::Dtype::Float16)?.contiguous()?.view_dtype(mlx_rs::Dtype::Uint16)?;
+            mlx_rs::transforms::eval([&x16])?;
+            let tc = std::time::Instant::now();
+            let har = self.decoder.generator.harmonic_spec(&f0, noise, &mut tr)?;
+            let har16 = har.as_dtype(mlx_rs::Dtype::Float16)?.contiguous()?.view_dtype(mlx_rs::Dtype::Uint16)?;
+            mlx_rs::transforms::eval([&har16])?;
+            let td = std::time::Instant::now();
+            let out = vec![(x16.as_slice::<u16>().to_vec(), har16.as_slice::<u16>().to_vec())];
+            let te = std::time::Instant::now();
+            eprintln!(
+                "[prep-split] F={} f0n={:.2}ms front={:.2}ms har={:.2}ms copy={:.2}ms tot={:.2}ms",
+                f,
+                (tb - ta).as_secs_f64() * 1e3,
+                (tc - tb).as_secs_f64() * 1e3,
+                (td - tc).as_secs_f64() * 1e3,
+                (te - td).as_secs_f64() * 1e3,
+                (te - ta).as_secs_f64() * 1e3,
+            );
+            return Ok(out);
+        }
+        let prof = std::env::var_os("KOKORO_PREP_PROF").is_some();
+        let front_f16 = !std::env::var("KOKORO_PREP_FRONT_F16").is_ok_and(|v| v == "0");
+        let f0n_f16 = std::env::var("KOKORO_PREP_F0N_F16").is_ok_and(|v| v == "1");
+        let t0 = std::time::Instant::now();
+        let b_n = items.len();
+        let mut asrs = Vec::with_capacity(b_n);
+        let mut s_decs = Vec::with_capacity(b_n);
+        let mut s_preds = Vec::with_capacity(b_n);
+        let mut shareds = Vec::with_capacity(b_n);
+        let mut noises = Vec::with_capacity(b_n);
+        let mut all_shared = true;
+        for &(t, ref_s, noise) in items {
+            ensure!(ref_s.len() == 256, "ref_s must have 256 values");
+            t.check()?;
+            let f = t.frames as i32;
+            asrs.push(Array::from_slice(&t.asr, &[1, 512, f]));
+            s_decs.push(Array::from_slice(&ref_s[..128], &[1, 128]));
+            s_preds.push(Array::from_slice(&ref_s[128..], &[1, 128]));
+            noises.push(noise);
+            if let Some(sh) = &t.shared {
+                shareds.push(Array::from_slice(sh, &[1, f, 512]));
+            } else {
+                all_shared = false;
+            }
+        }
+        let (f0s, ns): (Vec<Array>, Vec<Array>) = if all_shared {
+            self.f0n.forward_shared_batch(&shareds, &s_preds, f0n_f16)?.into_iter().unzip()
+        } else {
+            let mut f0v = Vec::with_capacity(b_n);
+            let mut nv = Vec::with_capacity(b_n);
+            for (i, &(t, _, _)) in items.iter().enumerate() {
+                let f = t.frames as i32;
+                let (f0, n) = match &t.shared {
+                    Some(sh) => self.f0n.forward_shared(&Array::from_slice(sh, &[1, f, 512]), &s_preds[i])?,
+                    None => self.f0n.forward(&Array::from_slice(&t.en, &[1, 640, f]), &s_preds[i])?,
+                };
+                f0v.push(f0);
+                nv.push(n);
+            }
+            (f0v, nv)
+        };
+        let pairs = self.decoder.prepare_ane_gpu_batch(&asrs, &f0s, &ns, &s_decs, &noises, front_f16)?;
+        let mut arrays: Vec<Array> = Vec::with_capacity(b_n * 2);
+        for (x, har) in pairs {
+            let x_act = crate::istftnet::leaky_relu(&x, 0.1)?;
+            let x16 = x_act.as_dtype(mlx_rs::Dtype::Float16)?.contiguous()?.view_dtype(mlx_rs::Dtype::Uint16)?;
+            let har16 = har.as_dtype(mlx_rs::Dtype::Float16)?.contiguous()?.view_dtype(mlx_rs::Dtype::Uint16)?;
+            arrays.push(x16);
+            arrays.push(har16);
+        }
+        let t_build = t0.elapsed();
+        mlx_rs::transforms::eval(arrays.iter())?;
+        let t_eval = t0.elapsed();
+        let mut out = Vec::with_capacity(items.len());
+        for pair in arrays.chunks_exact(2) {
+            out.push((pair[0].as_slice::<u16>().to_vec(), pair[1].as_slice::<u16>().to_vec()));
+        }
+        if prof {
+            let frames_sum: usize = items.iter().map(|&(t, _, _)| t.frames).sum();
+            let t_copy = t0.elapsed();
+            eprintln!(
+                "[prep-gpu] b={} frames={} build={:.2}ms eval={:.2}ms copy={:.2}ms tot={:.2}ms",
+                items.len(),
+                frames_sum,
+                t_build.as_secs_f64() * 1e3,
+                (t_eval - t_build).as_secs_f64() * 1e3,
+                (t_copy - t_eval).as_secs_f64() * 1e3,
+                t_copy.as_secs_f64() * 1e3,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Batched GPU-accelerated exact-FP32 `F0/N + harmonic_spec` preparation (skips the 5-block
+    /// decoder frontend, which runs on M4 ANE via `AneEngine::run_frontend` at 5.3x faster & 0% GPU).
+    /// Returns `(f0 [2F], n [2F], har_f16 [(120F+1)*22])` per utterance in ONE `eval` call.
+    pub fn prepare_f0n_har_batch_f16(&self, items: &[(&HostTextOut, &[f32], &Noise)]) -> Result<Vec<(Vec<f32>, Vec<f32>, Vec<u16>)>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let b_n = items.len();
+        let mut s_preds = Vec::with_capacity(b_n);
+        let mut shareds = Vec::with_capacity(b_n);
+        let mut all_shared = true;
+        for &(t, ref_s, _) in items {
+            ensure!(ref_s.len() == 256, "ref_s must have 256 values");
+            t.check()?;
+            let f = t.frames as i32;
+            s_preds.push(Array::from_slice(&ref_s[128..], &[1, 128]));
+            if let Some(sh) = &t.shared {
+                shareds.push(Array::from_slice(sh, &[1, f, 512]));
+            } else {
+                all_shared = false;
+            }
+        }
+        let (f0s, ns): (Vec<Array>, Vec<Array>) = if all_shared {
+            self.f0n.forward_shared_batch(&shareds, &s_preds, false)?.into_iter().unzip()
+        } else {
+            let mut f0v = Vec::with_capacity(b_n);
+            let mut nv = Vec::with_capacity(b_n);
+            for (i, &(t, _, _)) in items.iter().enumerate() {
+                let f = t.frames as i32;
+                let (f0, n) = match &t.shared {
+                    Some(sh) => self.f0n.forward_shared(&Array::from_slice(sh, &[1, f, 512]), &s_preds[i])?,
+                    None => self.f0n.forward(&Array::from_slice(&t.en, &[1, 640, f]), &s_preds[i])?,
+                };
+                f0v.push(f0);
+                nv.push(n);
+            }
+            (f0v, nv)
+        };
+        let mut tr = crate::istftnet::Trace::off();
+        let mut arrays: Vec<Array> = Vec::with_capacity(b_n * 3);
+        for i in 0..b_n {
+            let f0_c = f0s[i].as_dtype(mlx_rs::Dtype::Float32)?.contiguous()?;
+            let n_c = ns[i].as_dtype(mlx_rs::Dtype::Float32)?.contiguous()?;
+            let har = self.decoder.generator.harmonic_spec(&f0_c, items[i].2, &mut tr)?;
+            let har16 = har.as_dtype(mlx_rs::Dtype::Float16)?.contiguous()?.view_dtype(mlx_rs::Dtype::Uint16)?;
+            arrays.push(f0_c);
+            arrays.push(n_c);
+            arrays.push(har16);
+        }
+        mlx_rs::transforms::eval(arrays.iter())?;
+        let mut out = Vec::with_capacity(b_n);
+        for trip in arrays.chunks_exact(3) {
+            out.push((
+                trip[0].as_slice::<f32>().to_vec(),
+                trip[1].as_slice::<f32>().to_vec(),
+                trip[2].as_slice::<u16>().to_vec(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Batched GPU exact-FP32 `F0/N` prediction ONLY (skips both 5-block decoder frontend -> ANE
+    /// and harmonic source + STFT -> Metal `cbPrep`!). Returns `(f0 [2F], n [2F])` in exact FP32.
+    pub fn prepare_f0n_only_batch(&self, items: &[(&HostTextOut, &[f32])]) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let b_n = items.len();
+        let mut s_preds = Vec::with_capacity(b_n);
+        let mut shareds = Vec::with_capacity(b_n);
+        let mut all_shared = true;
+        for &(t, ref_s) in items {
+            ensure!(ref_s.len() == 256, "ref_s must have 256 values");
+            t.check()?;
+            let f = t.frames as i32;
+            s_preds.push(Array::from_slice(&ref_s[128..], &[1, 128]));
+            if let Some(sh) = &t.shared {
+                shareds.push(Array::from_slice(sh, &[1, f, 512]));
+            } else {
+                all_shared = false;
+            }
+        }
+        let pairs = if all_shared {
+            self.f0n.forward_shared_batch(&shareds, &s_preds, false)?
+        } else {
+            let mut pv = Vec::with_capacity(b_n);
+            for (i, &(t, _)) in items.iter().enumerate() {
+                let f = t.frames as i32;
+                let pair = match &t.shared {
+                    Some(sh) => self.f0n.forward_shared(&Array::from_slice(sh, &[1, f, 512]), &s_preds[i])?,
+                    None => self.f0n.forward(&Array::from_slice(&t.en, &[1, 640, f]), &s_preds[i])?,
+                };
+                pv.push(pair);
+            }
+            pv
+        };
+        let mut arrays: Vec<Array> = Vec::with_capacity(b_n * 2);
+        for (f0, n) in pairs {
+            arrays.push(f0.as_dtype(mlx_rs::Dtype::Float32)?.contiguous()?);
+            arrays.push(n.as_dtype(mlx_rs::Dtype::Float32)?.contiguous()?);
+        }
+        mlx_rs::transforms::eval(arrays.iter())?;
+        let mut out = Vec::with_capacity(b_n);
+        for pair in arrays.chunks_exact(2) {
+            out.push((pair[0].as_slice::<f32>().to_vec(), pair[1].as_slice::<f32>().to_vec()));
+        }
+        Ok(out)
+    }
+
+    /// Batched GPU exact-FP32 `F0` ONLY prediction (`F0[0..2] + F0_proj`, 3 blocks — skips `N[0..2]`
+    /// + decoder frontend -> ANE `ane_front_n` and harmonic source/STFT -> Metal `cbPrep`!).
+    pub fn prepare_f0_only_batch(&self, items: &[(&HostTextOut, &[f32])]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let b_n = items.len();
+        let mut s_preds = Vec::with_capacity(b_n);
+        let mut shareds = Vec::with_capacity(b_n);
+        let mut all_shared = true;
+        for &(t, ref_s) in items {
+            ensure!(ref_s.len() == 256, "ref_s must have 256 values");
+            t.check()?;
+            let f = t.frames as i32;
+            s_preds.push(Array::from_slice(&ref_s[128..], &[1, 128]));
+            if let Some(sh) = &t.shared {
+                shareds.push(Array::from_slice(sh, &[1, f, 512]));
+            } else {
+                all_shared = false;
+            }
+        }
+        let f0s = if all_shared {
+            self.f0n.forward_f0_only_batch(&shareds, &s_preds)?
+        } else {
+            let mut fv = Vec::with_capacity(b_n);
+            for (i, &(t, _)) in items.iter().enumerate() {
+                let f = t.frames as i32;
+                let (f0, _) = match &t.shared {
+                    Some(sh) => self.f0n.forward_shared(&Array::from_slice(sh, &[1, f, 512]), &s_preds[i])?,
+                    None => self.f0n.forward(&Array::from_slice(&t.en, &[1, 640, f]), &s_preds[i])?,
+                };
+                fv.push(f0);
+            }
+            fv
+        };
+        let mut arrays: Vec<Array> = Vec::with_capacity(b_n);
+        for f0 in f0s {
+            arrays.push(f0.as_dtype(mlx_rs::Dtype::Float32)?.contiguous()?);
+        }
+        mlx_rs::transforms::eval(arrays.iter())?;
+        Ok(arrays.iter().map(|a| a.as_slice::<f32>().to_vec()).collect())
     }
 }
 

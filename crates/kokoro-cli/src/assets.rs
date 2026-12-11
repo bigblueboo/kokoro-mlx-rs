@@ -1,6 +1,6 @@
 //! Default locations of the model and the frontend data.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 
 pub use kokoro_mlx::model::find_model_dir;
@@ -21,6 +21,9 @@ pub fn find_frontend_dir(explicit: Option<&Path>) -> Result<PathBuf> {
             candidates.push(anc.join("fixtures/frontend"));
         }
     }
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/kokoro-mlx/frontend"));
+    }
     candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/frontend"));
     for c in &candidates {
         if c.join(kokoro_frontend::LEXICON_SUBDIR).is_dir() {
@@ -30,5 +33,25 @@ pub fn find_frontend_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     bail!(
         "frontend data not found (looked in {}); run scripts/frontend/prepare_assets.sh, or pass --frontend-dir / set KOKORO_FRONTEND_DIR",
         candidates.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// Resolve a specific Hugging Face `(repo, revision)` snapshot from the local HF hub cache.
+pub fn find_model_dir_for(repo: &str, revision: &str) -> Result<PathBuf> {
+    let cache = kokoro_mlx::model::hf_hub_cache().context("cannot locate the Hugging Face cache (HOME unset)")?;
+    let repo_dir = format!("models--{}", repo.replace('/', "--"));
+    let snap = cache.join(&repo_dir).join("snapshots").join(revision);
+    if snap.join("config.json").is_file() && snap.join("kokoro-v1_0.pth").is_file() {
+        return Ok(snap);
+    }
+    if let Some(p) = std::env::var_os("KOKORO_MODEL_DIR") {
+        let dir = PathBuf::from(p);
+        if dir.join("config.json").is_file() && dir.join("kokoro-v1_0.pth").is_file() {
+            return Ok(dir);
+        }
+    }
+    bail!(
+        "Kokoro model snapshot {repo}@{revision} not found in {} (expected config.json and kokoro-v1_0.pth); pass localPath or download it into the Hugging Face cache",
+        snap.display()
     )
 }

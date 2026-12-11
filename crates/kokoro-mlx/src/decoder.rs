@@ -39,8 +39,15 @@ impl Hybrid {
     }
 
     /// The measured best plan (round 4c): stage 1's noise branch on the CPU, stage 0's on the GPU.
+    /// `KOKORO_HYBRID_NOISE=none|s0|s1|both` overrides for A/B benchmarking.
     pub fn stage1(cpu: Arc<CpuAcoustic>, workers: usize) -> Self {
-        Self::new(cpu, workers, [false, true])
+        let cn = match std::env::var("KOKORO_HYBRID_NOISE").as_deref() {
+            Ok("none") | Ok("0") => [false, false],
+            Ok("s0") => [true, false],
+            Ok("both") => [true, true],
+            _ => [false, true],
+        };
+        Self::new(cpu, workers, cn)
     }
 
     /// Stage-1 MRF branch to offload to the CPU while the GPU runs the other two branches:
@@ -253,17 +260,62 @@ impl Decoder {
 
     /// `forward_hybrid`, recording when each piece became available (`HybridTimes`).
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_hybrid_timed(&self, asr: &Array, f0: &Array, n: &Array, s: &Array, noise: &Noise, h: &Hybrid, mut tm: Option<&mut HybridTimes>) -> Result<Array> {
-        let t_start = Instant::now();
-        let (Some(k), Some(_)) = (self.generator.fft.as_ref(), self.adain.as_ref()) else {
-            bail!("forward_hybrid needs the fast path (Decoder::set_fast(true))");
-        };
+    pub fn forward_hybrid_timed(&self, asr: &Array, f0: &Array, n: &Array, s: &Array, noise: &Noise, h: &Hybrid, tm: Option<&mut HybridTimes>) -> Result<Array> {
         ensure!(asr.ndim() == 3 && asr.shape()[0] == 1 && asr.shape()[1] == 512, "asr must be [1, 512, F], got {:?}", asr.shape());
         let frames = asr.shape()[2];
         ensure!(frames >= 1, "asr must have at least one frame");
         ensure!(f0.shape() == [1, 2 * frames] && n.shape() == [1, 2 * frames], "f0/n must be [1, {}]", 2 * frames);
+        let frames_u = frames as usize;
+        self.forward_hybrid_core(frames_u, f0, s, noise, h, tm, false, |proj| {
+            let asr_t = asr.transpose_axes(&[0, 2, 1])?;
+            self.frontend_bank(&asr_t, f0, n, s, proj, &mut Trace::off())
+        })
+    }
+
+    /// 3-way heterogeneous ANE + GPU + CPU hybrid decoder: starts `harmonic_spec(f0)` on the GPU
+    /// first (`async_eval`), then invokes `make_xpre()` (e.g. M4 ANE fused `N + decoder frontend`)
+    /// **in parallel with the GPU harmonic source**, and feeds the resulting `[1, 2F, 512]` tensor
+    /// directly into the GPU+CPU hybrid generator (`x_activated = true` when `LeakyReLU(0.1)` was
+    /// already applied on ANE).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_hybrid_from_xpre_fn<F>(
+        &self,
+        frames: usize,
+        f0: &Array,
+        s: &Array,
+        noise: &Noise,
+        h: &Hybrid,
+        x_activated: bool,
+        make_xpre: F,
+    ) -> Result<Array>
+    where
+        F: FnOnce() -> Result<Array>,
+    {
+        ensure!(frames >= 1, "frames must be >= 1");
+        ensure!(f0.shape() == [1, 2 * frames as i32], "f0 must be [1, {}], got {:?}", 2 * frames, f0.shape());
+        self.forward_hybrid_core(frames, f0, s, noise, h, None, x_activated, |_| make_xpre())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_hybrid_core<F>(
+        &self,
+        frames: usize,
+        f0: &Array,
+        s: &Array,
+        noise: &Noise,
+        h: &Hybrid,
+        mut tm: Option<&mut HybridTimes>,
+        x_activated: bool,
+        make_xpre: F,
+    ) -> Result<Array>
+    where
+        F: FnOnce(Option<&Array>) -> Result<Array>,
+    {
+        let t_start = Instant::now();
+        let (Some(k), Some(_)) = (self.generator.fft.as_ref(), self.adain.as_ref()) else {
+            bail!("forward_hybrid needs the fast path (Decoder::set_fast(true))");
+        };
         ensure!(s.shape() == [1, 128], "s must be [1, 128], got {:?}", s.shape());
-        let frames = frames as usize;
         let gen = &self.generator;
         let (t0, th) = h.cpu.stage_lengths(frames);
         let s_host = {
@@ -275,30 +327,34 @@ impl Decoder {
             Some(b) => Some(b.project(s)?),
             None => None,
         };
-        // 1. what the CPU branch needs: F0/N (lazy input) -> harmonic source -> STFT
+        // 1. what the CPU branch needs: F0 -> harmonic source -> STFT (submitted in its own
+        //    async_eval first so `har.eval()` wakes the CPU branch as soon as `har` finishes,
+        //    while `gpu_xs[0]` and `make_xpre()` (e.g. M4 ANE frontend) overlap right behind it).
         let har = gen.harmonic_spec(f0, noise, &mut Trace::off())?;
         mlx_rs::transforms::async_eval([&har])?;
-        // 2. the main path up to stage 0's join, plus any noise branch kept on the GPU
-        let asr_t = asr.transpose_axes(&[0, 2, 1])?;
-        let x = self.frontend_bank(&asr_t, f0, n, s, proj.as_ref(), &mut Trace::off())?;
-        let ym0 = gen.hybrid_taps(0, &x, false)?;
         let mut gpu_xs: [Option<Array>; 2] = [None, None];
         for (i, g) in gpu_xs.iter_mut().enumerate() {
             if !h.cpu_noise[i] {
                 *g = Some(gen.hybrid_noise_gpu(k, i, &har, s, proj.as_ref())?);
             }
         }
-        {
-            let mut sub = vec![&ym0];
-            sub.extend(gpu_xs[0].iter());
-            mlx_rs::transforms::async_eval(sub)?;
+        if let Some(gx) = &gpu_xs[0] {
+            mlx_rs::transforms::async_eval([gx])?;
         }
         if let Some(gx) = &gpu_xs[1] {
             mlx_rs::transforms::async_eval([gx])?;
         }
-        har.eval()?;
-        ensure!(har.shape() == [1, th as i32, 22], "har {:?}, expected [1, {th}, 22]", har.shape());
-        let har_host: &[f32] = har.as_slice::<f32>();
+        // 2. the main path up to stage 0's join (runs on ANE while GPU computes har + gpu_xs[0]!)
+        let x = make_xpre(proj.as_ref())?;
+        ensure!(x.shape() == [1, 2 * frames as i32, 512], "x_pre {:?}, expected [1, {}, 512]", x.shape(), 2 * frames);
+        let ym0 = gen.hybrid_taps(0, &x, x_activated)?;
+        mlx_rs::transforms::async_eval([&ym0])?;
+        let need_cpu_noise = h.cpu_noise.iter().any(|&b| b);
+        if need_cpu_noise {
+            har.eval()?;
+            ensure!(har.shape() == [1, th as i32, 22], "har {:?}, expected [1, {th}, 22]", har.shape());
+        }
+        let har_host: &[f32] = if need_cpu_noise { har.as_slice::<f32>() } else { &[] };
         let t_har = t_start.elapsed();
         let cpu = &*h.cpu;
         let (workers, cpu_noise) = (h.workers, h.cpu_noise);
@@ -320,24 +376,26 @@ impl Decoder {
         // is guaranteed free before the calling thread runs the CPU MRF branch.
         let stage1 = std::thread::scope(|scope| -> Result<Result<Array, (Array, Array, Array, crate::istftnet::PendingInv, usize)>> {
             let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<()>, Duration)>();
-            let side = std::thread::Builder::new().name("kokoro-hybrid-side".into());
-            side.spawn_scoped(scope, move || {
-                let mut sc = h.scratch.lock().unwrap_or_else(|e| e.into_inner());
-                for (i, b) in bufs.iter().enumerate() {
-                    if let Some(pb) = b {
-                        let (t, c) = lens[i];
-                        // SAFETY: (hostarray contract) the calling thread evaluates nothing that
-                        // depends on this buffer's array before it receives this branch's
-                        // message below, and the buffer came from the pool unshared.
-                        let out = unsafe { pb.slice_mut(t * c) };
-                        let r = cpu.noise_branch(i, har_host, frames, s_ref, workers, out, &mut sc);
-                        let failed = r.is_err();
-                        if tx.send((i, r, t_start.elapsed())).is_err() || failed {
-                            return;
+            if need_cpu_noise {
+                let side = std::thread::Builder::new().name("kokoro-hybrid-side".into());
+                side.spawn_scoped(scope, move || {
+                    let mut sc = h.scratch.lock().unwrap_or_else(|e| e.into_inner());
+                    for (i, b) in bufs.iter().enumerate() {
+                        if let Some(pb) = b {
+                            let (t, c) = lens[i];
+                            // SAFETY: (hostarray contract) the calling thread evaluates nothing that
+                            // depends on this buffer's array before it receives this branch's
+                            // message below, and the buffer came from the pool unshared.
+                            let out = unsafe { pb.slice_mut(t * c) };
+                            let r = cpu.noise_branch(i, har_host, frames, s_ref, workers, out, &mut sc);
+                            let failed = r.is_err();
+                            if tx.send((i, r, t_start.elapsed())).is_err() || failed {
+                                return;
+                            }
                         }
                     }
-                }
-            })?;
+                })?;
+            }
             // Wait for CPU branch `i`; returns the array to join (a copy if MLX did not bind the
             // buffer in place).
             let wait = |i: usize, tm: &mut Option<&mut HybridTimes>| -> Result<Option<Array>> {
@@ -431,12 +489,13 @@ impl Decoder {
                 // `pending_r2` so that on long utterances (c6/c7, where >10 command buffers hit
                 // MLX's MAX_ACTIVE_TASKS backpressure) the CPU runs in parallel instead of waiting
                 // behind `async_eval(pending_r2)`.
-                mlx_rs::transforms::async_eval([&xu, &part])?;
+                let xu_f32 = if xu.dtype() == mlx_rs::Dtype::Float32 { xu } else { xu.as_dtype(mlx_rs::Dtype::Float32)? };
+                mlx_rs::transforms::async_eval([&xu_f32, &part])?;
                 mlx_rs::transforms::async_eval([&r_other])?;
-                xu.eval()?;
+                xu_f32.eval()?;
                 let c1 = cpu.stage_channels(1);
-                ensure!(xu.shape() == [1, th as i32, c1 as i32], "hybrid mrf1: xu {:?}, expected [1, {th}, {c1}]", xu.shape());
-                let xu_host: &[f32] = xu.as_slice::<f32>();
+                ensure!(xu_f32.shape() == [1, th as i32, c1 as i32], "hybrid mrf1: xu {:?}, expected [1, {th}, {c1}]", xu_f32.shape());
+                let xu_host: &[f32] = xu_f32.as_slice::<f32>();
                 let (mrf_pb, mrf_bound) = h.pages.bind(th, c1)?;
                 std::thread::scope(|scope| -> Result<()> {
                     let pb = &mrf_pb;
@@ -477,21 +536,108 @@ impl Decoder {
         self.frontend_bank(asr, f0, n, s, None, trace)
     }
 
+    pub fn prepare_ane_frontend_only(&self, asr: &Array, f0: &Array, n: &Array, s: &Array, trace: &mut Trace) -> Result<Array> {
+        let proj = match (&self.bank, &self.adain) {
+            (Some(b), Some(_)) => Some(b.project(s)?),
+            _ => None,
+        };
+        self.frontend_bank(asr, f0, n, s, proj.as_ref(), trace)
+    }
+
+    /// GPU-accelerated ANE preparation: computes `(x_pre [1, 2F, 512], har [1, 120F+1, 22])` in
+    /// NLC f32 layout (lazy; caller evaluates both in a single MLX batch).
+    pub fn prepare_ane_gpu(&self, asr: &Array, f0: &Array, n: &Array, s: &Array, noise: &Noise) -> Result<(Array, Array)> {
+        ensure!(asr.ndim() == 3 && asr.shape()[0] == 1, "asr must be [1, 512, F], got {:?}", asr.shape());
+        let frames = asr.shape()[2];
+        ensure!(f0.shape() == [1, 2 * frames] && n.shape() == [1, 2 * frames], "f0/n must be [1, {}]", 2 * frames);
+        let asr = asr.transpose_axes(&[0, 2, 1])?; // [1, F, 512]
+        let proj = match (&self.bank, &self.adain) {
+            (Some(b), Some(_)) => Some(b.project(s)?),
+            _ => None,
+        };
+        let mut trace = Trace::off();
+        let x = self.frontend_bank(&asr, f0, n, s, proj.as_ref(), &mut trace)?;
+        let har = self.generator.harmonic_spec(f0, noise, &mut trace)?;
+        Ok((x, har))
+    }
+
+    /// Variable-length batched GPU ANE prep sharing ONE weight read across `asrs.len()` utterances
+    /// through `encode` and `decode[0..3]` (zero padding, exact per-utterance boundaries & InstanceNorm!).
+    pub fn prepare_ane_gpu_batch(
+        &self,
+        asrs: &[Array],
+        f0s: &[Array],
+        ns: &[Array],
+        ss: &[Array],
+        noises: &[&Noise],
+        front_f16: bool,
+    ) -> Result<Vec<(Array, Array)>> {
+        let b_n = asrs.len();
+        if b_n == 0 {
+            return Ok(vec![]);
+        }
+        let Some(k) = self.adain.as_ref() else {
+            return (0..b_n)
+                .map(|i| self.prepare_ane_gpu(&asrs[i], &f0s[i], &ns[i], &ss[i], noises[i]))
+                .collect();
+        };
+        let proj_vec = match &self.bank {
+            Some(b) => Some(b.project_batch(ss)?),
+            None => None,
+        };
+        let projs: Vec<Option<&Array>> = match &proj_vec {
+            Some(v) => v.iter().map(Some).collect(),
+            None => vec![None; b_n],
+        };
+        let mut asr_nlcs = Vec::with_capacity(b_n);
+        let mut f0cs = Vec::with_capacity(b_n);
+        let mut ncs = Vec::with_capacity(b_n);
+        let mut xs = Vec::with_capacity(b_n);
+        let mut asr_ress = Vec::with_capacity(b_n);
+        for i in 0..b_n {
+            let asr = asrs[i].transpose_axes(&[0, 2, 1])?; // [1, F, 512]
+            let t2 = f0s[i].shape()[1];
+            let f0c = self.f0_conv.forward(&f0s[i].reshape(&[1, t2, 1])?)?;
+            let nc = self.n_conv.forward(&ns[i].reshape(&[1, t2, 1])?)?;
+            xs.push(ops::concatenate(&[&asr, &f0c, &nc], 2)?);
+            asr_ress.push(self.asr_res.forward(&asr)?);
+            asr_nlcs.push(asr);
+            f0cs.push(f0c);
+            ncs.push(nc);
+        }
+        let _ = asr_nlcs;
+        xs = self.encode.forward_fast_bank_batch(k, &xs, ss, &projs, front_f16)?;
+        for block in &self.decode {
+            for i in 0..b_n {
+                xs[i] = ops::concatenate(&[&xs[i], &asr_ress[i], &f0cs[i], &ncs[i]], 2)?;
+            }
+            xs = block.forward_fast_bank_batch(k, &xs, ss, &projs, front_f16)?;
+        }
+        let mut trace = Trace::off();
+        let mut out = Vec::with_capacity(b_n);
+        for (i, x) in xs.into_iter().enumerate() {
+            let har = self.generator.harmonic_spec(&f0s[i], noises[i], &mut trace)?;
+            out.push((x, har));
+        }
+        Ok(out)
+    }
+
     fn frontend_bank(&self, asr: &Array, f0: &Array, n: &Array, s: &Array, proj: Option<&Array>, trace: &mut Trace) -> Result<Array> {
+        let use_f16 = self.generator.is_fast_f16() && !trace.record;
         let t2 = f0.shape()[1];
         let f0c = self.f0_conv.forward(&f0.reshape(&[1, t2, 1])?)?;
         let nc = self.n_conv.forward(&n.reshape(&[1, t2, 1])?)?;
         trace.stage("F0_conv", &f0c, Layout::Ncl)?;
         trace.stage("N_conv", &nc, Layout::Ncl)?;
         let x = ops::concatenate(&[asr, &f0c, &nc], 2)?;
-        let mut x = self.encode.forward_with_bank(self.adain.as_ref(), &x, s, proj)?;
+        let mut x = self.encode.forward_with_bank_f16(self.adain.as_ref(), &x, s, proj, use_f16)?;
         trace.stage("encode", &x, Layout::Ncl)?;
         let asr_res = self.asr_res.forward(asr)?;
         trace.stage("asr_res", &asr_res, Layout::Ncl)?;
         // upstream concatenates the residual inputs until (and including) the first upsampling block
         for (i, block) in self.decode.iter().enumerate() {
             x = ops::concatenate(&[&x, &asr_res, &f0c, &nc], 2)?;
-            x = block.forward_with_bank(self.adain.as_ref(), &x, s, proj)?;
+            x = block.forward_with_bank_f16(self.adain.as_ref(), &x, s, proj, use_f16)?;
             trace.stage(&format!("decode{i}"), &x, Layout::Ncl)?;
         }
         Ok(x)

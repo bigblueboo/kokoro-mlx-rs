@@ -23,6 +23,10 @@
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <unistd.h>
 
 #include <algorithm>
 #include <arm_neon.h>
@@ -108,28 +112,49 @@ kernel void stats_add(device half4 *x [[buffer(0)]], device const half *sm [[buf
     }
 }
 
+struct PackMeta {
+    uint n_utts;
+    uint pad0;
+    float eps;
+    float pad1;
+    uint utt_start[16];
+    uint utt_end[16];
+    float utt_count[16];
+    float row_count[16];
+};
+
 kernel void finalize(device const float2 *partial [[buffer(0)]], device const float2 *gb [[buffer(1)]],
                      device float2 *ss [[buffer(2)]], constant uint4 &dims [[buffer(3)]],
-                     constant float4 &params [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+                     constant PackMeta &meta [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
     uint N = dims.x, C = dims.y;
-    if (c >= C) return;
-    float count = params.x, eps = params.y;
-    device const float *rowCount = (device const float *)(gb + C);
+    uint c = gid.x, u = gid.y;
+    if (c >= C || u >= meta.n_utts) return;
+    uint r0 = meta.utt_start[u], r1 = meta.utt_end[u];
+    float count = meta.utt_count[u];
+    float eps = meta.eps;
     float total = 0, total_q = 0;
-    float ref = partial[(c * N) * 2 + 1].x;
-    for (uint n = 0; n < N; n++) {
+    float ref = partial[(c * N + r0) * 2 + 1].x;
+    for (uint n = r0; n < r1; n++) {
         float2 sq = partial[(c * N + n) * 2];
         float kn = partial[(c * N + n) * 2 + 1].x;
-        float cn = rowCount[n];
+        float cn = meta.row_count[n];
         float d = kn - ref;
         total += sq.x + d * cn;
         total_q += sq.y + 2 * d * sq.x + d * d * cn;
     }
     float mean_r = total / count;
     float var = max(total_q / count - mean_r * mean_r, 0.0f);
-    float2 g = gb[c];
+    float2 g = gb[u * C + c];
     float scale = g.x * rsqrt(var + eps);
-    ss[c] = float2(scale, g.y - (mean_r + ref) * scale);
+    float2 out_ss = float2(scale, g.y - (mean_r + ref) * scale);
+    for (uint n = r0; n < r1; n++) {
+        ss[n * C + c] = out_ss;
+    }
+    if (u + 1u == meta.n_utts) {
+        for (uint n = r1; n < N; n++) {
+            ss[n * C + c] = float2(0.0f, 0.0f);
+        }
+    }
 }
 
 kernel void apply_phase(device const half4 *x [[buffer(0)]], device const half4 *zm [[buffer(1)]],
@@ -143,7 +168,7 @@ kernel void apply_phase(device const half4 *x [[buffer(0)]], device const half4 
     uint cols4 = min(64u, Q4 - q04);
     uint nat4 = cols4 * D;
     uint natBase4 = q04 * D;
-    float2 sc = ss[c];
+    float2 sc = ss[n * C + c];
     if (pd.y > 1) {
         for (uint k = t; k < nat4; k += 64) {
             float4 z = (float4(x[row4 + natBase4 + k]) * sc.x + sc.y) * float4(zm[mrow4 + natBase4 + k]);
@@ -183,7 +208,7 @@ kernel void apply(device const half4 *x [[buffer(0)]], device const half4 *zm [[
     if (gid.x >= W4) return;
     uint n = dims.x - 1 - gid.z, c = C - 1 - gid.y;
     uint idx = (n * C + c) * W4 + gid.x;
-    float2 p = ss[c];
+    float2 p = ss[n * C + c];
     float4 z = (float4(x[idx]) * p.x + p.y) * float4(zm[n * W4 + gid.x]);
     float4 sz = sin(z);
     out[idx] = half4(z + sz * sz);
@@ -383,6 +408,28 @@ struct MaskSpan {
     int hi = 0;
 };
 
+struct PackMetaHost {
+    uint32_t n_utts = 0;
+    uint32_t pad0 = 0;
+    float eps = 1e-5f;
+    float pad1 = 0.0f;
+    uint32_t utt_start[16] = {0};
+    uint32_t utt_end[16] = {0};
+    float utt_count[16] = {0};
+    float row_count[16] = {0};
+};
+
+extern "C" struct AnePackedItem {
+    const float* xpre_nlc;
+    int valid_xpre;
+    const float* har_nlc;
+    int har_frames;
+    const float* style128;
+    float* out_audio;
+    int row_start;
+    int row_count;
+};
+
 static inline void fillFp16Row(uint16_t* row, int w, int lo, int hi) {
     if (lo > 0) std::memset(row, 0, size_t(lo) * 2);
     int j = lo;
@@ -392,26 +439,51 @@ static inline void fillFp16Row(uint16_t* row, int w, int lo, int hi) {
     if (hi < w) std::memset(row + hi, 0, size_t(w - hi) * 2);
 }
 
-// Closed-form fp16 step-function mask fill (zero f32 staging vectors, zero vImageConvert).
-static void fillMasksFp16(uint16_t* smDst, uint16_t* zmDst, int r, int core, int halo,
-                          int rate, int crop, int wDst, int valid,
-                          float* rowCounts, std::vector<MaskSpan>& smSpans, std::vector<MaskSpan>& zmSpans) {
-    smSpans.resize(r);
-    zmSpans.resize(r);
+// Closed-form fp16 step-function mask fill for 1..r packed utterances sharing one ANE bucket.
+static void fillMasksFp16Packed(uint16_t* smDst, uint16_t* zmDst, int r, int core, int halo,
+                                int rate, int crop, int wDst, const AnePackedItem* items, int nItems,
+                                bool plusOneValid, PackMetaHost& meta,
+                                std::vector<MaskSpan>& smSpans, std::vector<MaskSpan>& zmSpans) {
+    smSpans.assign(r, {0, 0});
+    zmSpans.assign(r, {0, 0});
+    meta = PackMetaHost{};
+    meta.n_utts = uint32_t(nItems);
     const int span = core * rate;
+    int rowToUtt[16];
+    for (int rn = 0; rn < 16; ++rn) rowToUtt[rn] = -1;
+    for (int u = 0; u < nItems; ++u) {
+        meta.utt_start[u] = uint32_t(items[u].row_start);
+        meta.utt_end[u] = uint32_t(items[u].row_start + items[u].row_count);
+        for (int rn = items[u].row_start; rn < items[u].row_start + items[u].row_count; ++rn) {
+            rowToUtt[rn] = u;
+        }
+    }
     for (int rn = 0; rn < r; ++rn) {
-        const int baseGi = (rn * core - halo) * rate + crop;
+        int u = rowToUtt[rn];
+        if (u < 0) {
+            std::memset(smDst + size_t(rn) * wDst, 0, size_t(wDst) * 2);
+            std::memset(zmDst + size_t(rn) * wDst, 0, size_t(wDst) * 2);
+            meta.row_count[rn] = 0.0f;
+            continue;
+        }
+        const AnePackedItem& it = items[u];
+        const int localRn = rn - it.row_start;
+        const int localRows = it.row_count;
+        const int valid = it.valid_xpre * rate + (plusOneValid ? 1 : 0);
+        const int baseGi = (localRn * core - halo) * rate + crop;
         const int zlo = std::clamp(-baseGi, 0, wDst);
         const int zhi = std::clamp(valid - baseGi, 0, wDst);
-        const int giLo = rn * span;
-        const int giHi = (rn == r - 1) ? valid : std::min((rn + 1) * span, valid);
+        const int giLo = localRn * span;
+        const int giHi = (localRn == localRows - 1) ? valid : std::min((localRn + 1) * span, valid);
         const int slo = std::clamp(giLo - baseGi, 0, wDst);
         const int shi = std::clamp(std::max(giLo, giHi) - baseGi, 0, wDst);
         fillFp16Row(smDst + size_t(rn) * wDst, wDst, slo, shi);
         fillFp16Row(zmDst + size_t(rn) * wDst, wDst, zlo, zhi);
         smSpans[rn] = {slo, shi};
         zmSpans[rn] = {zlo, zhi};
-        rowCounts[rn] = float(shi - slo);
+        float rc = float(shi - slo);
+        meta.row_count[rn] = rc;
+        meta.utt_count[u] += rc;
     }
 }
 
@@ -489,16 +561,43 @@ struct Chain {
     id<MTLCommandQueue> queue = nil;
 };
 
-// Pre-bound Core ML step: zero ObjC allocations, zero dictionary construction, zero map lookups.
+struct FoldedDirectAneClasses {
+    bool ready = false;
+    Class clsDesc = nil;
+    Class clsInMem = nil;
+    Class clsReq = nil;
+    Class clsSurf = nil;
+};
+
+static const FoldedDirectAneClasses& getFoldedDirectAne() {
+    static FoldedDirectAneClasses dc;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        if (dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW)) {
+            dc.clsDesc = objc_getClass("_ANEInMemoryModelDescriptor");
+            dc.clsInMem = objc_getClass("_ANEInMemoryModel");
+            dc.clsReq = objc_getClass("_ANERequest");
+            dc.clsSurf = objc_getClass("_ANEIOSurfaceObject");
+            dc.ready = (dc.clsDesc && dc.clsInMem && dc.clsReq && dc.clsSurf);
+        }
+    });
+    return dc;
+}
+
+// Pre-bound Core ML or Direct _ANEInMemoryModel step: zero ObjC allocations per call.
 struct StepBinding {
     std::string name;
     MLModel* model = nil;
     MLDictionaryFeatureProvider* prov = nil;
     MLPredictionOptions* opts = nil;
+    id directModel = nil;
+    id directReq = nil;
+    bool useDirect = false;
 
     bool init1(const std::string& fn, MLModel* m, const char* inName, SharedTensor* inT, SharedTensor* outT, std::string& errOut) {
         name = fn;
         model = m;
+        useDirect = false;
         opts = [MLPredictionOptions new];
         opts.outputBackings = @{@"y": outT->array};
         NSError* err = nil;
@@ -508,9 +607,37 @@ struct StepBinding {
         return true;
     }
 
+    bool initDirect1(const std::string& fn, id dm, SharedTensor* inT, SharedTensor* outT, std::string& errOut) {
+        if (!inT->pixelBuffer || !outT->pixelBuffer) {
+            errOut = fn + ": direct ANE requires IOSurface-backed tensors";
+            return false;
+        }
+        const auto& dc = getFoldedDirectAne();
+        name = fn;
+        directModel = dm;
+        useDirect = true;
+        IOSurfaceRef sIn = CVPixelBufferGetIOSurface(inT->pixelBuffer);
+        IOSurfaceRef sOut = CVPixelBufferGetIOSurface(outT->pixelBuffer);
+        id inObj = ((id(*)(id, SEL, IOSurfaceRef))objc_msgSend)(dc.clsSurf, sel_registerName("objectWithIOSurface:"), sIn);
+        id outObj = ((id(*)(id, SEL, IOSurfaceRef))objc_msgSend)(dc.clsSurf, sel_registerName("objectWithIOSurface:"), sOut);
+        directReq = ((id(*)(id, SEL, id, id, id, id, id, id, id))objc_msgSend)(
+            dc.clsReq, sel_registerName("requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:"),
+            @[inObj], @[@0], @[outObj], @[@0], nil, nil, @0);
+        if (!directReq) { errOut = fn + ": DirectANE req failed"; return false; }
+        NSError* err = nil;
+        BOOL okMap = ((BOOL(*)(id, SEL, id, BOOL, NSError**))objc_msgSend)(
+            directModel, sel_registerName("mapIOSurfacesWithRequest:cacheInference:error:"), directReq, YES, &err);
+        if (!okMap) {
+            errOut = fn + ": DirectANE map: " + (err ? err.localizedDescription.UTF8String : "failed");
+            return false;
+        }
+        return true;
+    }
+
     bool init2(const std::string& fn, MLModel* m, const char* in1, SharedTensor* t1, const char* in2, SharedTensor* t2, SharedTensor* outT, std::string& errOut) {
         name = fn;
         model = m;
+        useDirect = false;
         opts = [MLPredictionOptions new];
         opts.outputBackings = @{@"y": outT->array};
         NSError* err = nil;
@@ -524,6 +651,13 @@ struct StepBinding {
     }
 
     inline bool run(std::string& errOut) const {
+        if (useDirect) {
+            NSError* err = nil;
+            BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError**))objc_msgSend)(
+                directModel, sel_registerName("evaluateWithQoS:options:request:error:"), 21u, @{}, directReq, &err);
+            if (!ok) { errOut = name + ": DirectANE: " + (err ? err.localizedDescription.UTF8String : "failed"); return false; }
+            return true;
+        }
         @autoreleasepool {
             NSError* err = nil;
             id<MLFeatureProvider> res = [model predictionFromFeatures:prov options:opts error:&err];
@@ -565,6 +699,8 @@ struct AneBucket {
     std::unordered_map<std::string, int> phase;
     std::vector<float> table;
     std::unordered_map<std::string, MLModel*> models;
+    std::unordered_map<std::string, id> directModels;
+    bool useDirect = false;
     std::unordered_map<std::string, std::unique_ptr<SharedTensor>> pool;
     std::unordered_map<std::string, Chain> chains;
 
@@ -585,6 +721,28 @@ struct AneBucket {
     std::vector<MaskSpan> sm1Spans, zm1Spans, sm2Spans, zm2Spans;
     std::mutex callMutex; // one synthesis per bucket at a time (pooled buffers)
 
+    ~AneBucket() {
+        auto unmapStep = [](StepBinding& sb) {
+            if (sb.useDirect && sb.directModel && sb.directReq) {
+                ((void(*)(id, SEL, id))objc_msgSend)(sb.directModel, sel_registerName("unmapIOSurfacesWithRequest:"), sb.directReq);
+            }
+        };
+        auto unmapRb = [&](ResBlockPlan& rp) {
+            for (int k = 0; k < 3; ++k) { unmapStep(rp.c1[k]); unmapStep(rp.c2[k]); }
+        };
+        if (useDirect) {
+            unmapStep(stepUps0); unmapStep(stepNc0); unmapStep(stepNc1); unmapStep(stepUps1); unmapStep(stepPost);
+            unmapRb(planNr0); unmapRb(planNr1);
+            for (int i = 0; i < 6; ++i) unmapRb(planRb[i]);
+        }
+        for (auto& kv : directModels) {
+            if (kv.second) {
+                NSError* err = nil;
+                ((BOOL(*)(id, SEL, unsigned int, NSError**))objc_msgSend)(kv.second, sel_registerName("unloadWithQoS:error:"), 21u, &err);
+            }
+        }
+    }
+
     SharedTensor* pooled(const std::string& key, int c, int w, std::string& errOut) {
         auto it = pool.find(key);
         if (it != pool.end()) return it->second.get();
@@ -604,7 +762,7 @@ struct AneBucket {
         ch.ping[1] = pooled(name + ".p1", c, w, errOut); if (!ch.ping[1]) return nullptr;
         auto& sm = getSharedMetal();
         ch.partial = [sm.device newBufferWithLength:size_t(256) * rows * 16 options:MTLResourceStorageModeShared];
-        ch.ss = [sm.device newBufferWithLength:256 * 8 options:MTLResourceStorageModeShared];
+        ch.ss = [sm.device newBufferWithLength:size_t(rows) * 256 * 8 options:MTLResourceStorageModeShared];
         int qi = (name == "n1") ? 0 : (name.back() == '0' ? 1 : (name.back() == '1' ? 2 : 3));
         ch.queue = sm.queues[qi];
         auto res = chains.emplace(name, ch);
@@ -629,14 +787,21 @@ struct AneBucket {
             auto pit = phase.find(c1);
             plan.phaseD[k] = (pit != phase.end()) ? pit->second : 1;
 
-            auto m1 = models.find(c1), m2 = models.find(c2);
-            if (m1 == models.end() || m2 == models.end()) { errOut = "missing model " + c1 + "/" + c2; return false; }
             SharedTensor* next = ch->ping[k % 2];
-            if (!plan.c1[k].init1(c1, m1->second, "t", ch->t1, next, errOut)) return false;
-            if (residGpu) {
-                if (!plan.c2[k].init1(c2, m2->second, "t", ch->t1, next, errOut)) return false;
+            if (useDirect && residGpu) {
+                auto dm1 = directModels.find(c1), dm2 = directModels.find(c2);
+                if (dm1 == directModels.end() || dm2 == directModels.end()) { errOut = "missing direct " + c1 + "/" + c2; return false; }
+                if (!plan.c1[k].initDirect1(c1, dm1->second, ch->t1, next, errOut)) return false;
+                if (!plan.c2[k].initDirect1(c2, dm2->second, ch->t1, next, errOut)) return false;
             } else {
-                if (!plan.c2[k].init2(c2, m2->second, "t", ch->t1, "r", x, next, errOut)) return false;
+                auto m1 = models.find(c1), m2 = models.find(c2);
+                if (m1 == models.end() || m2 == models.end()) { errOut = "missing model " + c1 + "/" + c2; return false; }
+                if (!plan.c1[k].init1(c1, m1->second, "t", ch->t1, next, errOut)) return false;
+                if (residGpu) {
+                    if (!plan.c2[k].init1(c2, m2->second, "t", ch->t1, next, errOut)) return false;
+                } else {
+                    if (!plan.c2[k].init2(c2, m2->second, "t", ch->t1, "r", x, next, errOut)) return false;
+                }
             }
             x = next;
         }
@@ -644,7 +809,7 @@ struct AneBucket {
     }
 
     bool cpuAdaSnake(SharedTensor* xT, SharedTensor* outT, const std::vector<MaskSpan>& smSpans,
-                     const std::vector<MaskSpan>& zmSpans, size_t gbOffset, float count, float eps,
+                     const std::vector<MaskSpan>& zmSpans, size_t gbOffset, const PackMetaHost& meta, float eps,
                      int dIn, int dOut, SharedTensor* residual) {
         const int N = xT->rows, C = xT->channels, W = xT->width;
         __fp16* xBase = (__fp16*)xT->buffer.contents;
@@ -653,31 +818,87 @@ struct AneBucket {
         const float* gb = (const float*)((const uint8_t*)gbAll.contents + gbOffset);
         const MaskSpan* smP = smSpans.data();
         const MaskSpan* zmP = zmSpans.data();
+        const PackMetaHost metaCopy = meta;
 
-        const int nTasks = (C >= 64) ? 4 : 1;
+        static const int envTasks = []() {
+            const char* e = std::getenv("KOKORO_ANE_CPU_TASKS");
+            if (!e) return 4;
+            int v = std::atoi(e);
+            return (v >= 1 && v <= 8) ? v : 4;
+        }();
+        const int nTasks = (C >= 64) ? envTasks : 1;
         const int perC = (C + nTasks - 1) / nTasks;
         dispatch_queue_t qGlob = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
         dispatch_apply(nTasks, qGlob, ^(size_t taskIdx) {
             int c0 = int(taskIdx) * perC;
             int c1 = std::min(C, c0 + perC);
             for (int c = c0; c < c1; ++c) {
-                double sum = 0.0, sum2 = 0.0;
-                if (dIn == 1) {
-                    if (rBase) {
-                        for (int n = 0; n < N; ++n) {
-                            __fp16* row = xBase + (size_t(n) * C + c) * W;
-                            const __fp16* rrow = rBase + (size_t(n) * C + c) * W;
-                            const int slo = smP[n].lo, shi = smP[n].hi;
-                            int i = 0;
-                            for (; i + 8 <= W; i += 8) {
-                                float16x8_t xv = vld1q_f16(row + i);
-                                float16x8_t rv = vld1q_f16(rrow + i);
-                                float32x4_t s0 = vaddq_f32(vcvt_f32_f16(vget_low_f16(xv)), vcvt_f32_f16(vget_low_f16(rv)));
-                                float32x4_t s1 = vaddq_f32(vcvt_f32_f16(vget_high_f16(xv)), vcvt_f32_f16(vget_high_f16(rv)));
-                                vst1q_f16(row + i, vcombine_f16(vcvt_f16_f32(s0), vcvt_f16_f32(s1)));
+                int maxUsedRow = 0;
+                for (uint32_t u = 0; u < metaCopy.n_utts; ++u) {
+                    const int r0 = int(metaCopy.utt_start[u]);
+                    const int r1 = int(metaCopy.utt_end[u]);
+                    if (r1 > maxUsedRow) maxUsedRow = r1;
+                    const float count = metaCopy.utt_count[u];
+                    double sum = 0.0, sum2 = 0.0;
+                    if (dIn == 1) {
+                        if (rBase) {
+                            for (int n = r0; n < r1; ++n) {
+                                __fp16* row = xBase + (size_t(n) * C + c) * W;
+                                const __fp16* rrow = rBase + (size_t(n) * C + c) * W;
+                                const int slo = smP[n].lo, shi = smP[n].hi;
+                                int i = 0;
+                                for (; i + 8 <= slo; i += 8) {
+                                    float16x8_t xv = vld1q_f16(row + i), rv = vld1q_f16(rrow + i);
+                                    float32x4_t s0 = vaddq_f32(vcvt_f32_f16(vget_low_f16(xv)), vcvt_f32_f16(vget_low_f16(rv)));
+                                    float32x4_t s1 = vaddq_f32(vcvt_f32_f16(vget_high_f16(xv)), vcvt_f32_f16(vget_high_f16(rv)));
+                                    vst1q_f16(row + i, vcombine_f16(vcvt_f16_f32(s0), vcvt_f16_f32(s1)));
+                                }
+                                for (; i < slo; ++i) row[i] = (__fp16)((float)row[i] + (float)rrow[i]);
+                                if (slo < shi) {
+                                    float k = (float)(__fp16)((float)row[slo] + (float)rrow[slo]);
+                                    float32x4_t vk = vdupq_n_f32(k);
+                                    float32x4_t vs0 = vdupq_n_f32(0.0f), vq0 = vdupq_n_f32(0.0f);
+                                    float32x4_t vs1 = vdupq_n_f32(0.0f), vq1 = vdupq_n_f32(0.0f);
+                                    int j = slo;
+                                    for (; j + 8 <= shi; j += 8) {
+                                        float16x8_t xv = vld1q_f16(row + j), rv = vld1q_f16(rrow + j);
+                                        float32x4_t s0 = vaddq_f32(vcvt_f32_f16(vget_low_f16(xv)), vcvt_f32_f16(vget_low_f16(rv)));
+                                        float32x4_t s1 = vaddq_f32(vcvt_f32_f16(vget_high_f16(xv)), vcvt_f32_f16(vget_high_f16(rv)));
+                                        float16x8_t hsum = vcombine_f16(vcvt_f16_f32(s0), vcvt_f16_f32(s1));
+                                        vst1q_f16(row + j, hsum);
+                                        // Accumulate stats from the stored fp16-rounded values so
+                                        // vector and scalar tails match the exact normalized tensor.
+                                        float32x4_t v0 = vsubq_f32(vcvt_f32_f16(vget_low_f16(hsum)), vk);
+                                        float32x4_t v1 = vsubq_f32(vcvt_f32_f16(vget_high_f16(hsum)), vk);
+                                        vs0 = vaddq_f32(vs0, v0); vq0 = vfmaq_f32(vq0, v0, v0);
+                                        vs1 = vaddq_f32(vs1, v1); vq1 = vfmaq_f32(vq1, v1, v1);
+                                    }
+                                    double rs = (double)vaddvq_f32(vaddq_f32(vs0, vs1));
+                                    double rq = (double)vaddvq_f32(vaddq_f32(vq0, vq1));
+                                    for (; j < shi; ++j) {
+                                        __fp16 hs = (__fp16)((float)row[j] + (float)rrow[j]);
+                                        row[j] = hs;
+                                        double v = (double)(float)hs - (double)k;
+                                        rs += v; rq += v * v;
+                                    }
+                                    double cn = double(shi - slo);
+                                    sum += rs + (double)k * cn;
+                                    sum2 += rq + 2.0 * (double)k * rs + (double)k * (double)k * cn;
+                                }
+                                i = std::max(slo, shi);
+                                for (; i + 8 <= W; i += 8) {
+                                    float16x8_t xv = vld1q_f16(row + i), rv = vld1q_f16(rrow + i);
+                                    float32x4_t s0 = vaddq_f32(vcvt_f32_f16(vget_low_f16(xv)), vcvt_f32_f16(vget_low_f16(rv)));
+                                    float32x4_t s1 = vaddq_f32(vcvt_f32_f16(vget_high_f16(xv)), vcvt_f32_f16(vget_high_f16(rv)));
+                                    vst1q_f16(row + i, vcombine_f16(vcvt_f16_f32(s0), vcvt_f16_f32(s1)));
+                                }
+                                for (; i < W; ++i) row[i] = (__fp16)((float)row[i] + (float)rrow[i]);
                             }
-                            for (; i < W; ++i) row[i] = (__fp16)((float)row[i] + (float)rrow[i]);
-                            if (slo < shi) {
+                        } else {
+                            for (int n = r0; n < r1; ++n) {
+                                const int slo = smP[n].lo, shi = smP[n].hi;
+                                if (slo >= shi) continue;
+                                const __fp16* row = xBase + (size_t(n) * C + c) * W;
                                 float k = (float)row[slo];
                                 float32x4_t vk = vdupq_n_f32(k);
                                 float32x4_t vs0 = vdupq_n_f32(0.0f), vq0 = vdupq_n_f32(0.0f);
@@ -702,141 +923,196 @@ struct AneBucket {
                             }
                         }
                     } else {
-                        for (int n = 0; n < N; ++n) {
+                        const int Q = W / dIn;
+                        for (int n = r0; n < r1; ++n) {
                             const int slo = smP[n].lo, shi = smP[n].hi;
                             if (slo >= shi) continue;
                             const __fp16* row = xBase + (size_t(n) * C + c) * W;
-                            float k = (float)row[slo];
-                            float32x4_t vk = vdupq_n_f32(k);
-                            float32x4_t vs0 = vdupq_n_f32(0.0f), vq0 = vdupq_n_f32(0.0f);
-                            float32x4_t vs1 = vdupq_n_f32(0.0f), vq1 = vdupq_n_f32(0.0f);
-                            int j = slo;
-                            for (; j + 8 <= shi; j += 8) {
-                                float16x8_t hv = vld1q_f16(row + j);
-                                float32x4_t v0 = vsubq_f32(vcvt_f32_f16(vget_low_f16(hv)), vk);
-                                float32x4_t v1 = vsubq_f32(vcvt_f32_f16(vget_high_f16(hv)), vk);
-                                vs0 = vaddq_f32(vs0, v0); vq0 = vfmaq_f32(vq0, v0, v0);
-                                vs1 = vaddq_f32(vs1, v1); vq1 = vfmaq_f32(vq1, v1, v1);
+                            double rs = 0.0, rq = 0.0;
+                            for (int p = 0; p < dIn; ++p) {
+                                const __fp16* prow = row + size_t(p) * Q;
+                                int qlo = (slo > p) ? (slo - p + dIn - 1) / dIn : 0;
+                                int qhi = (shi > p) ? (shi - p + dIn - 1) / dIn : 0;
+                                if (qhi > Q) qhi = Q;
+                                if (qlo >= qhi) continue;
+                                float k = (float)prow[qlo];
+                                float32x4_t vk = vdupq_n_f32(k);
+                                float32x4_t vs0 = vdupq_n_f32(0.0f), vq0 = vdupq_n_f32(0.0f);
+                                int q = qlo;
+                                for (; q + 4 <= qhi; q += 4) {
+                                    float32x4_t v = vsubq_f32(vcvt_f32_f16(vld1_f16(prow + q)), vk);
+                                    vs0 = vaddq_f32(vs0, v); vq0 = vfmaq_f32(vq0, v, v);
+                                }
+                                double ps = (double)vaddvq_f32(vs0), pq = (double)vaddvq_f32(vq0);
+                                for (; q < qhi; ++q) {
+                                    double v = (double)(float)prow[q] - (double)k;
+                                    ps += v; pq += v * v;
+                                }
+                                double cn = double(qhi - qlo);
+                                rs += ps + (double)k * cn;
+                                rq += pq + 2.0 * (double)k * ps + (double)k * (double)k * cn;
                             }
-                            double rs = (double)vaddvq_f32(vaddq_f32(vs0, vs1));
-                            double rq = (double)vaddvq_f32(vaddq_f32(vq0, vq1));
-                            for (; j < shi; ++j) {
-                                double v = (double)(float)row[j] - (double)k;
-                                rs += v; rq += v * v;
-                            }
-                            double cn = double(shi - slo);
-                            sum += rs + (double)k * cn;
-                            sum2 += rq + 2.0 * (double)k * rs + (double)k * (double)k * cn;
+                            sum += rs;
+                            sum2 += rq;
                         }
                     }
-                } else {
-                    const int Q = W / dIn;
-                    for (int n = 0; n < N; ++n) {
-                        const int slo = smP[n].lo, shi = smP[n].hi;
-                        if (slo >= shi) continue;
-                        const __fp16* row = xBase + (size_t(n) * C + c) * W;
-                        double rs = 0.0, rq = 0.0;
-                        for (int p = 0; p < dIn; ++p) {
-                            const __fp16* prow = row + size_t(p) * Q;
-                            int qlo = (slo > p) ? (slo - p + dIn - 1) / dIn : 0;
-                            int qhi = (shi > p) ? (shi - p + dIn - 1) / dIn : 0;
-                            if (qhi > Q) qhi = Q;
-                            if (qlo >= qhi) continue;
-                            float k = (float)prow[qlo];
-                            float32x4_t vk = vdupq_n_f32(k);
-                            float32x4_t vs0 = vdupq_n_f32(0.0f), vq0 = vdupq_n_f32(0.0f);
-                            int q = qlo;
-                            for (; q + 4 <= qhi; q += 4) {
-                                float32x4_t v = vsubq_f32(vcvt_f32_f16(vld1_f16(prow + q)), vk);
-                                vs0 = vaddq_f32(vs0, v); vq0 = vfmaq_f32(vq0, v, v);
+
+                    double mean = sum / double(count);
+                    double var = std::max(sum2 / double(count) - mean * mean, 0.0);
+                    float gx = gb[(size_t(u) * C + c) * 2], gy = gb[(size_t(u) * C + c) * 2 + 1];
+                    float scale = gx / std::sqrt(float(var) + eps);
+                    float bias = gy - float(mean) * scale;
+                    float32x4_t vscale = vdupq_n_f32(scale);
+                    float32x4_t vbias = vdupq_n_f32(bias);
+
+                    if (dIn == 1 && dOut == 1) {
+                        for (int n = r0; n < r1; ++n) {
+                            const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
+                            __fp16* orow = outBase + (size_t(n) * C + c) * W;
+                            const int zlo = zmP[n].lo, zhi = zmP[n].hi;
+                            if (zlo > 0) std::memset(orow, 0, size_t(zlo) * 2);
+                            int j = zlo;
+                            for (; j + 8 <= zhi; j += 8) {
+                                float16x8_t hv = vld1q_f16(xrow + j);
+                                float32x4_t z0 = vfmaq_f32(vbias, vcvt_f32_f16(vget_low_f16(hv)), vscale);
+                                float32x4_t z1 = vfmaq_f32(vbias, vcvt_f32_f16(vget_high_f16(hv)), vscale);
+                                vst1q_f16(orow + j, vcombine_f16(vcvt_f16_f32(neon_snake_f32(z0)), vcvt_f16_f32(neon_snake_f32(z1))));
                             }
-                            double ps = (double)vaddvq_f32(vs0), pq = (double)vaddvq_f32(vq0);
-                            for (; q < qhi; ++q) {
-                                double v = (double)(float)prow[q] - (double)k;
-                                ps += v; pq += v * v;
-                            }
-                            double cn = double(qhi - qlo);
-                            rs += ps + (double)k * cn;
-                            rq += pq + 2.0 * (double)k * ps + (double)k * (double)k * cn;
+                            for (; j < zhi; ++j) orow[j] = (__fp16)scalar_snake_f32((float)xrow[j] * scale + bias);
+                            if (zhi < W) std::memset(orow + zhi, 0, size_t(W - zhi) * 2);
                         }
-                        sum += rs;
-                        sum2 += rq;
+                    } else if (dOut == 3) {
+                        const int Q = W / 3;
+                        for (int n = r0; n < r1; ++n) {
+                            const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
+                            __fp16* orow = outBase + (size_t(n) * C + c) * W;
+                            const int zlo = zmP[n].lo, zhi = zmP[n].hi;
+                            if (zlo >= zhi) { std::memset(orow, 0, size_t(W) * 2); continue; }
+                            int qBaseLo = (zlo + 2) / 3;
+                            int qBaseHi = zhi / 3;
+                            for (int p = 0; p < 3; ++p) {
+                                __fp16* op = orow + size_t(p) * Q;
+                                int qlo = (zlo > p) ? (zlo - p + 2) / 3 : 0;
+                                int qhi = (zhi > p) ? (zhi - p + 2) / 3 : 0;
+                                if (qhi > Q) qhi = Q;
+                                if (qlo > 0) std::memset(op, 0, size_t(qlo) * 2);
+                                for (int q = qlo; q < std::min(qBaseLo, qhi); ++q) op[q] = (__fp16)scalar_snake_f32((float)xrow[q * 3 + p] * scale + bias);
+                                for (int q = std::max(qBaseHi, qlo); q < qhi; ++q) op[q] = (__fp16)scalar_snake_f32((float)xrow[q * 3 + p] * scale + bias);
+                                if (qhi < Q) std::memset(op + qhi, 0, size_t(Q - qhi) * 2);
+                            }
+                            __fp16* op0 = orow;
+                            __fp16* op1 = orow + Q;
+                            __fp16* op2 = orow + 2 * Q;
+                            int q = qBaseLo;
+                            for (; q + 8 <= qBaseHi; q += 8) {
+                                float16x8x3_t d3 = vld3q_f16(xrow + q * 3);
+                                auto do8 = [&](float16x8_t hv) -> float16x8_t {
+                                    float32x4_t z0 = vfmaq_f32(vbias, vcvt_f32_f16(vget_low_f16(hv)), vscale);
+                                    float32x4_t z1 = vfmaq_f32(vbias, vcvt_f32_f16(vget_high_f16(hv)), vscale);
+                                    return vcombine_f16(vcvt_f16_f32(neon_snake_f32(z0)), vcvt_f16_f32(neon_snake_f32(z1)));
+                                };
+                                vst1q_f16(op0 + q, do8(d3.val[0]));
+                                vst1q_f16(op1 + q, do8(d3.val[1]));
+                                vst1q_f16(op2 + q, do8(d3.val[2]));
+                            }
+                            for (; q < qBaseHi; ++q) {
+                                op0[q] = (__fp16)scalar_snake_f32((float)xrow[q * 3 + 0] * scale + bias);
+                                op1[q] = (__fp16)scalar_snake_f32((float)xrow[q * 3 + 1] * scale + bias);
+                                op2[q] = (__fp16)scalar_snake_f32((float)xrow[q * 3 + 2] * scale + bias);
+                            }
+                        }
+                    } else if (dOut > 1) {
+                        const int Q = W / dOut;
+                        for (int n = r0; n < r1; ++n) {
+                            const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
+                            __fp16* orow = outBase + (size_t(n) * C + c) * W;
+                            const int zlo = zmP[n].lo, zhi = zmP[n].hi;
+                            if (zlo >= zhi) { std::memset(orow, 0, size_t(W) * 2); continue; }
+                            for (int p = 0; p < dOut; ++p) {
+                                __fp16* op = orow + size_t(p) * Q;
+                                int qlo = (zlo > p) ? (zlo - p + dOut - 1) / dOut : 0;
+                                int qhi = (zhi > p) ? (zhi - p + dOut - 1) / dOut : 0;
+                                if (qhi > Q) qhi = Q;
+                                if (qlo > 0) std::memset(op, 0, size_t(qlo) * 2);
+                                int q = qlo;
+                                for (; q + 4 <= qhi; q += 4) {
+                                    int w0 = q * dOut + p;
+                                    float tmp[4] = {(float)xrow[w0], (float)xrow[w0 + dOut], (float)xrow[w0 + 2 * dOut], (float)xrow[w0 + 3 * dOut]};
+                                    float32x4_t z = vfmaq_f32(vbias, vld1q_f32(tmp), vscale);
+                                    vst1_f16(op + q, vcvt_f16_f32(neon_snake_f32(z)));
+                                }
+                                for (; q < qhi; ++q) op[q] = (__fp16)scalar_snake_f32((float)xrow[q * dOut + p] * scale + bias);
+                                if (qhi < Q) std::memset(op + qhi, 0, size_t(Q - qhi) * 2);
+                            }
+                        }
+                    } else if (dIn == 3) {
+                        const int Q = W / 3;
+                        for (int n = r0; n < r1; ++n) {
+                            const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
+                            __fp16* orow = outBase + (size_t(n) * C + c) * W;
+                            const int zlo = zmP[n].lo, zhi = zmP[n].hi;
+                            if (zlo >= zhi) { std::memset(orow, 0, size_t(W) * 2); continue; }
+                            if (zlo > 0) std::memset(orow, 0, size_t(zlo) * 2);
+                            if (zhi < W) std::memset(orow + zhi, 0, size_t(W - zhi) * 2);
+                            int qBaseLo = (zlo + 2) / 3;
+                            int qBaseHi = zhi / 3;
+                            const __fp16* xp0 = xrow;
+                            const __fp16* xp1 = xrow + Q;
+                            const __fp16* xp2 = xrow + 2 * Q;
+                            for (int p = 0; p < 3; ++p) {
+                                const __fp16* xp = xrow + size_t(p) * Q;
+                                int qlo = (zlo > p) ? (zlo - p + 2) / 3 : 0;
+                                int qhi = (zhi > p) ? (zhi - p + 2) / 3 : 0;
+                                if (qhi > Q) qhi = Q;
+                                for (int q = qlo; q < std::min(qBaseLo, qhi); ++q) orow[q * 3 + p] = (__fp16)scalar_snake_f32((float)xp[q] * scale + bias);
+                                for (int q = std::max(qBaseHi, qlo); q < qhi; ++q) orow[q * 3 + p] = (__fp16)scalar_snake_f32((float)xp[q] * scale + bias);
+                            }
+                            int q = qBaseLo;
+                            for (; q + 8 <= qBaseHi; q += 8) {
+                                auto do8 = [&](const __fp16* xp) -> float16x8_t {
+                                    float16x8_t hv = vld1q_f16(xp + q);
+                                    float32x4_t z0 = vfmaq_f32(vbias, vcvt_f32_f16(vget_low_f16(hv)), vscale);
+                                    float32x4_t z1 = vfmaq_f32(vbias, vcvt_f32_f16(vget_high_f16(hv)), vscale);
+                                    return vcombine_f16(vcvt_f16_f32(neon_snake_f32(z0)), vcvt_f16_f32(neon_snake_f32(z1)));
+                                };
+                                float16x8x3_t s3 = {{do8(xp0), do8(xp1), do8(xp2)}};
+                                vst3q_f16(orow + q * 3, s3);
+                            }
+                            for (; q < qBaseHi; ++q) {
+                                orow[q * 3 + 0] = (__fp16)scalar_snake_f32((float)xp0[q] * scale + bias);
+                                orow[q * 3 + 1] = (__fp16)scalar_snake_f32((float)xp1[q] * scale + bias);
+                                orow[q * 3 + 2] = (__fp16)scalar_snake_f32((float)xp2[q] * scale + bias);
+                            }
+                        }
+                    } else {
+                        const int Q = W / dIn;
+                        for (int n = r0; n < r1; ++n) {
+                            const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
+                            __fp16* orow = outBase + (size_t(n) * C + c) * W;
+                            const int zlo = zmP[n].lo, zhi = zmP[n].hi;
+                            if (zlo >= zhi) { std::memset(orow, 0, size_t(W) * 2); continue; }
+                            if (zlo > 0) std::memset(orow, 0, size_t(zlo) * 2);
+                            if (zhi < W) std::memset(orow + zhi, 0, size_t(W - zhi) * 2);
+                            for (int p = 0; p < dIn; ++p) {
+                                const __fp16* xp = xrow + size_t(p) * Q;
+                                int qlo = (zlo > p) ? (zlo - p + dIn - 1) / dIn : 0;
+                                int qhi = (zhi > p) ? (zhi - p + dIn - 1) / dIn : 0;
+                                if (qhi > Q) qhi = Q;
+                                int q = qlo;
+                                for (; q + 4 <= qhi; q += 4) {
+                                    float32x4_t z = vfmaq_f32(vbias, vcvt_f32_f16(vld1_f16(xp + q)), vscale);
+                                    __fp16 tmp[4];
+                                    vst1_f16(tmp, vcvt_f16_f32(neon_snake_f32(z)));
+                                    int w0 = q * dIn + p;
+                                    orow[w0] = tmp[0]; orow[w0 + dIn] = tmp[1]; orow[w0 + 2 * dIn] = tmp[2]; orow[w0 + 3 * dIn] = tmp[3];
+                                }
+                                for (; q < qhi; ++q) orow[q * dIn + p] = (__fp16)scalar_snake_f32((float)xp[q] * scale + bias);
+                            }
+                        }
                     }
                 }
-
-                double mean = sum / double(count);
-                double var = std::max(sum2 / double(count) - mean * mean, 0.0);
-                float gx = gb[2 * c], gy = gb[2 * c + 1];
-                float scale = gx / std::sqrt(float(var) + eps);
-                float bias = gy - float(mean) * scale;
-                float32x4_t vscale = vdupq_n_f32(scale);
-                float32x4_t vbias = vdupq_n_f32(bias);
-
-                if (dIn == 1 && dOut == 1) {
-                    for (int n = 0; n < N; ++n) {
-                        const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
-                        __fp16* orow = outBase + (size_t(n) * C + c) * W;
-                        const int zlo = zmP[n].lo, zhi = zmP[n].hi;
-                        if (zlo > 0) std::memset(orow, 0, size_t(zlo) * 2);
-                        int j = zlo;
-                        for (; j + 8 <= zhi; j += 8) {
-                            float16x8_t hv = vld1q_f16(xrow + j);
-                            float32x4_t z0 = vfmaq_f32(vbias, vcvt_f32_f16(vget_low_f16(hv)), vscale);
-                            float32x4_t z1 = vfmaq_f32(vbias, vcvt_f32_f16(vget_high_f16(hv)), vscale);
-                            vst1q_f16(orow + j, vcombine_f16(vcvt_f16_f32(neon_snake_f32(z0)), vcvt_f16_f32(neon_snake_f32(z1))));
-                        }
-                        for (; j < zhi; ++j) orow[j] = (__fp16)scalar_snake_f32((float)xrow[j] * scale + bias);
-                        if (zhi < W) std::memset(orow + zhi, 0, size_t(W - zhi) * 2);
-                    }
-                } else if (dOut > 1) {
-                    const int Q = W / dOut;
-                    for (int n = 0; n < N; ++n) {
-                        const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
-                        __fp16* orow = outBase + (size_t(n) * C + c) * W;
-                        const int zlo = zmP[n].lo, zhi = zmP[n].hi;
-                        if (zlo >= zhi) { std::memset(orow, 0, size_t(W) * 2); continue; }
-                        for (int p = 0; p < dOut; ++p) {
-                            __fp16* op = orow + size_t(p) * Q;
-                            int qlo = (zlo > p) ? (zlo - p + dOut - 1) / dOut : 0;
-                            int qhi = (zhi > p) ? (zhi - p + dOut - 1) / dOut : 0;
-                            if (qhi > Q) qhi = Q;
-                            if (qlo > 0) std::memset(op, 0, size_t(qlo) * 2);
-                            int q = qlo;
-                            for (; q + 4 <= qhi; q += 4) {
-                                int w0 = q * dOut + p;
-                                float tmp[4] = {(float)xrow[w0], (float)xrow[w0 + dOut], (float)xrow[w0 + 2 * dOut], (float)xrow[w0 + 3 * dOut]};
-                                float32x4_t z = vfmaq_f32(vbias, vld1q_f32(tmp), vscale);
-                                vst1_f16(op + q, vcvt_f16_f32(neon_snake_f32(z)));
-                            }
-                            for (; q < qhi; ++q) op[q] = (__fp16)scalar_snake_f32((float)xrow[q * dOut + p] * scale + bias);
-                            if (qhi < Q) std::memset(op + qhi, 0, size_t(Q - qhi) * 2);
-                        }
-                    }
-                } else {
-                    const int Q = W / dIn;
-                    for (int n = 0; n < N; ++n) {
-                        const __fp16* xrow = xBase + (size_t(n) * C + c) * W;
-                        __fp16* orow = outBase + (size_t(n) * C + c) * W;
-                        const int zlo = zmP[n].lo, zhi = zmP[n].hi;
-                        if (zlo >= zhi) { std::memset(orow, 0, size_t(W) * 2); continue; }
-                        if (zlo > 0) std::memset(orow, 0, size_t(zlo) * 2);
-                        if (zhi < W) std::memset(orow + zhi, 0, size_t(W - zhi) * 2);
-                        for (int p = 0; p < dIn; ++p) {
-                            const __fp16* xp = xrow + size_t(p) * Q;
-                            int qlo = (zlo > p) ? (zlo - p + dIn - 1) / dIn : 0;
-                            int qhi = (zhi > p) ? (zhi - p + dIn - 1) / dIn : 0;
-                            if (qhi > Q) qhi = Q;
-                            int q = qlo;
-                            for (; q + 4 <= qhi; q += 4) {
-                                float32x4_t z = vfmaq_f32(vbias, vcvt_f32_f16(vld1_f16(xp + q)), vscale);
-                                __fp16 tmp[4];
-                                vst1_f16(tmp, vcvt_f16_f32(neon_snake_f32(z)));
-                                int w0 = q * dIn + p;
-                                orow[w0] = tmp[0]; orow[w0 + dIn] = tmp[1]; orow[w0 + 2 * dIn] = tmp[2]; orow[w0 + 3 * dIn] = tmp[3];
-                            }
-                            for (; q < qhi; ++q) orow[q * dIn + p] = (__fp16)scalar_snake_f32((float)xp[q] * scale + bias);
-                        }
-                    }
+                for (int n = maxUsedRow; n < N; ++n) {
+                    std::memset(outBase + (size_t(n) * C + c) * W, 0, size_t(W) * 2);
                 }
             }
         });
@@ -984,11 +1260,12 @@ struct AneBucket {
     }
 
     bool metalAdaSnake(id<MTLCommandQueue> q, SharedTensor* x, SharedTensor* out, SharedTensor* smT, SharedTensor* zmT,
-                       size_t gbOffset, float count, float eps, id<MTLBuffer> partial, id<MTLBuffer> ss,
+                       size_t gbOffset, const PackMetaHost& metaIn, float eps, id<MTLBuffer> partial, id<MTLBuffer> ss,
                        int dIn, int dOut, SharedTensor* residual, std::string& errOut) {
         auto& sm = getSharedMetal();
         uint32_t dims[4] = {(uint32_t)x->rows, (uint32_t)x->channels, (uint32_t)x->width, (uint32_t)dIn};
-        float params[4] = {count, eps, 0.0f, 0.0f};
+        PackMetaHost meta = metaIn;
+        meta.eps = eps;
         id<MTLCommandBuffer> cb = [(q ? q : sm.queue) commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         [e setComputePipelineState:(residual ? sm.statsAddPipe : sm.statsPipe)];
@@ -1003,8 +1280,8 @@ struct AneBucket {
         [e setBuffer:gbAll offset:gbOffset atIndex:1];
         [e setBuffer:ss offset:0 atIndex:2];
         [e setBytes:dims length:16 atIndex:3];
-        [e setBytes:params length:16 atIndex:4];
-        [e dispatchThreads:MTLSizeMake(x->channels, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(x->channels, 256), 1, 1)];
+        [e setBytes:&meta length:sizeof(PackMetaHost) atIndex:4];
+        [e dispatchThreads:MTLSizeMake(x->channels, meta.n_utts, 1) threadsPerThreadgroup:MTLSizeMake(std::min(x->channels, 256), 1, 1)];
         if (dIn == 1 && dOut == 1) {
             [e setComputePipelineState:sm.applyPipe];
         } else {
@@ -1161,7 +1438,7 @@ AneBucket* ane_bucket_load(const char* dir_c, const char* cache_dir_c, int rows,
             ae.bias = [e[@"bias"] intValue];
             ae.alpha = [e[@"alpha"] intValue];
             ae.gbOffset = totalGbBytes;
-            size_t sz = size_t(2 * ae.channels + rows) * 4;
+            size_t sz = size_t(rows) * size_t(2 * ae.channels) * 4;
             totalGbBytes += (sz + 255) & ~size_t(255); // 256-byte alignment for Metal buffer offsets
             b->adaIndex[ae.name] = i;
             b->adain.push_back(ae);
@@ -1209,21 +1486,93 @@ AneBucket* ane_bucket_load(const char* dir_c, const char* cache_dir_c, int rows,
             modelPath = mlcInCache;
         }
 
-        // Load all 53 functions SEQUENTIALLY (~0.75 s vs ~2.7 s with concurrentPerform!)
-        NSURL* modelURL = [NSURL fileURLWithPath:modelPath];
+        // Load all 53 functions: Direct _ANEInMemoryModel when KOKORO_ANE_DIRECT=1 (with clean Core ML fallback).
         NSArray* funcs = plan[@"functions"];
-        for (NSString* fn in funcs) {
-            MLModelConfiguration* cfg = [MLModelConfiguration new];
-            cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
-            cfg.functionName = fn;
-            MLModel* m = [MLModel modelWithContentsOfURL:modelURL configuration:cfg error:&err];
-            if (!m) {
-                std::string msg = std::string("load ") + fn.UTF8String + ": " + (err ? err.localizedDescription.UTF8String : "");
-                delete b;
-                if (err_out) *err_out = dupErr(msg);
-                return nullptr;
+        const bool wantDirect = []() {
+            const char* e = std::getenv("KOKORO_ANE_DIRECT");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        bool loadedDirect = false;
+        if (wantDirect && b->residGpu && getFoldedDirectAne().ready) {
+            const auto& dc = getFoldedDirectAne();
+            NSString* absModelPath = [[NSURL fileURLWithPath:modelPath] URLByStandardizingPath].path;
+            NSString* milPath = [absModelPath stringByAppendingPathComponent:@"model.mil"];
+            NSString* weightPath = [absModelPath stringByAppendingPathComponent:@"weights/weight.bin"];
+            NSString* milFull = [NSString stringWithContentsOfFile:milPath encoding:NSUTF8StringEncoding error:&err];
+            NSData* realW = [NSData dataWithContentsOfFile:weightPath options:NSDataReadingMappedIfSafe error:&err];
+            if (milFull && realW) {
+                loadedDirect = true;
+                NSDictionary* wDict = @{@"@model_path/weights/weight.bin": @{@"offset": @0, @"data": realW}};
+                for (NSString* fn in funcs) {
+                    NSString* needle = [NSString stringWithFormat:@"func %@<", fn];
+                    NSRange rFn = [milFull rangeOfString:needle];
+                    if (rFn.location == NSNotFound) { loadedDirect = false; break; }
+                    NSRange rEnd = [milFull rangeOfString:@"} ->" options:0 range:NSMakeRange(rFn.location, milFull.length - rFn.location)];
+                    if (rEnd.location == NSNotFound) { loadedDirect = false; break; }
+                    NSRange rSemi = [milFull rangeOfString:@";" options:0 range:NSMakeRange(rEnd.location, milFull.length - rEnd.location)];
+                    if (rSemi.location == NSNotFound) { loadedDirect = false; break; }
+                    NSString* fnBody = [[milFull substringWithRange:NSMakeRange(rFn.location, rSemi.location - rFn.location + 1)]
+                                        stringByReplacingOccurrencesOfString:needle withString:@"func main<"];
+                    NSString* milOne = [NSString stringWithFormat:
+                        @"program(1.3)\n[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3520.4.1\"}, {\"coremlc-version\", \"3520.5.1\"}})]\n{\n    %@\n}\n",
+                        fnBody];
+                    NSData* milData = [milOne dataUsingEncoding:NSUTF8StringEncoding];
+                    id desc = ((id(*)(id, SEL, id, id, id))objc_msgSend)(dc.clsDesc, sel_registerName("modelWithMILText:weights:optionsPlist:"), milData, wDict, nil);
+                    id inMem = desc ? ((id(*)(id, SEL, id))objc_msgSend)(dc.clsInMem, sel_registerName("inMemoryModelWithDescriptor:"), desc) : nil;
+                    if (!inMem) { loadedDirect = false; break; }
+                    BOOL exists = ((BOOL(*)(id, SEL))objc_msgSend)(inMem, sel_registerName("compiledModelExists"));
+                    if (!exists) {
+                        NSString* hexId = ((id(*)(id, SEL))objc_msgSend)(inMem, sel_registerName("hexStringIdentifier"));
+                        NSString* tmpDir = [NSTemporaryDirectory() stringByAppendingPathComponent:hexId];
+                        NSString* tmpWDir = [tmpDir stringByAppendingPathComponent:@"weights"];
+                        [fm createDirectoryAtPath:tmpWDir withIntermediateDirectories:YES attributes:nil error:nil];
+                        [milData writeToFile:[tmpDir stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+                        NSString* dstW = [tmpWDir stringByAppendingPathComponent:@"weight.bin"];
+                        unlink(dstW.UTF8String);
+                        if (symlink(weightPath.UTF8String, dstW.UTF8String) != 0) {
+                            [realW writeToFile:dstW atomically:YES];
+                        }
+                        if (!((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(inMem, sel_registerName("compileWithQoS:options:error:"), 21u, @{}, &err)) {
+                            loadedDirect = false;
+                            break;
+                        }
+                    }
+                    if (!((BOOL(*)(id, SEL, unsigned int, id, NSError**))objc_msgSend)(inMem, sel_registerName("loadWithQoS:options:error:"), 21u, @{}, &err)) {
+                        loadedDirect = false;
+                        break;
+                    }
+                    b->directModels[fn.UTF8String] = inMem;
+                }
+                if (!loadedDirect) {
+                    for (auto& kv : b->directModels) {
+                        if (kv.second) ((BOOL(*)(id, SEL, unsigned int, NSError**))objc_msgSend)(kv.second, sel_registerName("unloadWithQoS:error:"), 21u, &err);
+                    }
+                    b->directModels.clear();
+                }
             }
-            b->models[fn.UTF8String] = m;
+        }
+        b->useDirect = loadedDirect;
+        if (wantDirect && !loadedDirect) {
+            std::fprintf(stderr, "[ane-load] r=%d DirectANE unavailable/fallback (residGpu=%d err=%s)\n",
+                         rows, (int)b->residGpu, err ? err.localizedDescription.UTF8String : "none");
+        } else if (std::getenv("KOKORO_ANE_PROFILE") && std::strcmp(std::getenv("KOKORO_ANE_PROFILE"), "1") == 0) {
+            std::fprintf(stderr, "[ane-load] r=%d direct=%d\n", rows, (int)loadedDirect);
+        }
+        if (!loadedDirect) {
+            NSURL* modelURL = [NSURL fileURLWithPath:modelPath];
+            for (NSString* fn in funcs) {
+                MLModelConfiguration* cfg = [MLModelConfiguration new];
+                cfg.computeUnits = MLComputeUnitsCPUAndNeuralEngine;
+                cfg.functionName = fn;
+                MLModel* m = [MLModel modelWithContentsOfURL:modelURL configuration:cfg error:&err];
+                if (!m) {
+                    std::string msg = std::string("load ") + fn.UTF8String + ": " + (err ? err.localizedDescription.UTF8String : "");
+                    delete b;
+                    if (err_out) *err_out = dupErr(msg);
+                    return nullptr;
+                }
+                b->models[fn.UTF8String] = m;
+            }
         }
 
         // Pre-allocate all SharedTensors, Chains, and pre-bound Core ML StepBindings once at load.
@@ -1248,6 +1597,11 @@ AneBucket* ane_bucket_load(const char* dir_c, const char* cache_dir_c, int rows,
         if (!bErr.empty()) { delete b; if (err_out) *err_out = dupErr(bErr); return nullptr; }
 
         auto bind1 = [&](StepBinding& sb, const char* fn, const char* inName, SharedTensor* inT, SharedTensor* outT) -> bool {
+            if (b->useDirect) {
+                auto it = b->directModels.find(fn);
+                if (it == b->directModels.end()) { bErr = std::string("missing direct ") + fn; return false; }
+                return sb.initDirect1(fn, it->second, inT, outT, bErr);
+            }
             auto it = b->models.find(fn);
             if (it == b->models.end()) { bErr = std::string("missing ") + fn; return false; }
             return sb.init1(fn, it->second, inName, inT, outT, bErr);
@@ -1292,40 +1646,77 @@ struct AneProf {
 };
 static AneProf gAneProf;
 
-int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
-                          const float* har_nlc, int har_frames, const float* style128,
-                          float* out_audio, char** err_out) {
-    if (!b || !xpre_nlc || !har_nlc || !style128 || !out_audio) {
-        if (err_out) *err_out = dupErr("null pointer");
+int ane_bucket_synthesize_packed(AneBucket* b, const AnePackedItem* items, int n_items, char** err_out) {
+    if (!b || !items || n_items <= 0 || n_items > 16) {
+        if (err_out) *err_out = dupErr("invalid packed args");
         return -1;
     }
-    int cap = b->rows * b->core;
-    if (valid_xpre <= 0 || valid_xpre > cap) {
-        if (err_out) *err_out = dupErr("valid_xpre out of bucket capacity");
+    const int r = b->rows, core = b->core;
+    if (r > 16) {
+        if (err_out) *err_out = dupErr("bucket rows > 16 unsupported");
         return -1;
     }
+    int rowToUtt[16];
+    for (int i = 0; i < 16; ++i) rowToUtt[i] = -1;
+    int prevEnd = 0;
+    for (int u = 0; u < n_items; ++u) {
+        const AnePackedItem& it = items[u];
+        if (!it.xpre_nlc || !it.har_nlc || !it.style128 || !it.out_audio) {
+            if (err_out) *err_out = dupErr("null pointer in packed item");
+            return -1;
+        }
+        if (it.row_start != prevEnd || it.row_count <= 0 || it.row_start + it.row_count > r) {
+            if (err_out) *err_out = dupErr("packed item row ranges must be contiguous from 0 within bucket bounds");
+            return -1;
+        }
+        if (it.valid_xpre <= 0 || it.valid_xpre > it.row_count * core || it.har_frames < 0) {
+            if (err_out) *err_out = dupErr("packed item valid_xpre/har_frames out of row slice capacity");
+            return -1;
+        }
+        for (int rn = it.row_start; rn < it.row_start + it.row_count; ++rn) {
+            rowToUtt[rn] = u;
+        }
+        prevEnd = it.row_start + it.row_count;
+    }
+
     std::lock_guard<std::mutex> guard(b->callMutex);
     const bool prof = aneProfEnabled();
     const auto tStart = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     @autoreleasepool {
         std::string errStr;
-        const int r = b->rows, core = b->core, halo = b->halo;
+        const int halo = b->halo;
         const int w0 = b->w0, w1 = b->w1, w2 = b->w2, w2s = b->w2s(), crop = b->crop2;
-        const int harValid = valid_xpre * 60 + 1;
-        const int harUse = std::min(harValid, har_frames);
         const int q6 = b->q6, harPad = b->harPad;
         dispatch_queue_t qGlob = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
-        // 1 & 2. Direct tiled f32->fp16 folding straight into IOSurface buffers (zero ~33 MB f32 scratch).
+        // 1 & 2. Direct tiled f32->fp16 folding straight into IOSurface buffers for all packed items.
         __fp16* xInBase = (__fp16*)b->xIn->buffer.contents;
         __fp16* harInBase = (__fp16*)b->harIn->buffer.contents;
         __fp16* har6Base = (__fp16*)b->har6In->buffer.contents;
+        const int* rowToUttPtr = rowToUtt;
         dispatch_apply(r, qGlob, ^(size_t rn) {
+            __fp16* xDst = xInBase + rn * size_t(512) * w0;
+            __fp16* hDst = harInBase + rn * size_t(22) * w2s;
+            __fp16* h6Dst = har6Base + rn * size_t(22 * 6) * q6;
+            const int u = rowToUttPtr[rn];
+            if (u < 0) {
+                std::memset(xDst, 0, size_t(512) * w0 * 2);
+                std::memset(hDst, 0, size_t(22) * w2s * 2);
+                std::memset(h6Dst, 0, size_t(22 * 6) * q6 * 2);
+                return;
+            }
+            const AnePackedItem& it = items[u];
+            const int localRn = int(rn) - it.row_start;
+            const int valid_xpre = it.valid_xpre;
+            const int harValid = valid_xpre * 60 + 1;
+            const int harUse = std::min(harValid, it.har_frames);
+            const float* xpre_nlc = it.xpre_nlc;
+            const float* har_nlc = it.har_nlc;
+
             // 1a. Fold xPre [valid_xpre, 512] -> xIn [r, 512, w0] directly as fp16 in 8-col tiles.
-            int g0x = int(rn) * core - halo;
+            int g0x = localRn * core - halo;
             int xlo = std::clamp(-g0x, 0, w0);
             int xhi = std::clamp(valid_xpre - g0x, 0, w0);
-            __fp16* xDst = xInBase + rn * size_t(512) * w0;
             if (xlo >= xhi) {
                 std::memset(xDst, 0, size_t(512) * w0 * 2);
             } else {
@@ -1357,10 +1748,9 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
             }
 
             // 2a. Fold har [har_frames, 22] -> harIn [r, 22, w2s] (cropped by `crop`) directly as fp16.
-            int g0h = (int(rn) * core - halo) * 60;
+            int g0h = (localRn * core - halo) * 60;
             int hlo = std::clamp(-g0h - crop, 0, w2s);
             int hhi = std::clamp(harUse - g0h - crop, 0, w2s);
-            __fp16* hDst = harInBase + rn * size_t(22) * w2s;
             if (hlo >= hhi) {
                 std::memset(hDst, 0, size_t(22) * w2s * 2);
             } else {
@@ -1392,15 +1782,13 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
                 }
             }
 
-            // 2b. Direct space-to-depth 6 -> har6In [r, 22*6, q6] as fp16 (zero harFold / har6Scratch).
-            __fp16* h6Dst = har6Base + rn * size_t(22 * 6) * q6;
+            // 2b. Direct space-to-depth 6 -> har6In [r, 22*6, q6] as fp16.
             int rawLo = std::max(0, -g0h);
             int rawHi = std::min(w2, harUse - g0h);
             if (rawLo >= rawHi) {
                 std::memset(h6Dst, 0, size_t(22 * 6) * q6 * 2);
             } else {
                 for (int e = 0; e < 6; ++e) {
-                    // col = 6*q + e - harPad in [rawLo, rawHi)
                     int numLo = rawLo + harPad - e;
                     int numHi = rawHi + harPad - e;
                     int qlo = (numLo <= 0) ? 0 : (numLo + 5) / 6;
@@ -1432,31 +1820,29 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
             }
         });
 
-        // 3. Closed-form fp16 masks sm1, zm1, sm2, zm2 + stack rowCounts (zero f32 vectors / vImageConvert).
-        float rowCounts1[32] = {0}, rowCounts2[32] = {0};
-        fillMasksFp16((uint16_t*)b->m1s->buffer.contents, (uint16_t*)b->m1z->buffer.contents,
-                      r, core, halo, 10, 0, w1, valid_xpre * 10, rowCounts1, b->sm1Spans, b->zm1Spans);
-        fillMasksFp16((uint16_t*)b->m2s->buffer.contents, (uint16_t*)b->m2z->buffer.contents,
-                      r, core, halo, 60, crop, w2s, harValid, rowCounts2, b->sm2Spans, b->zm2Spans);
+        // 3. Closed-form fp16 masks sm1, zm1, sm2, zm2 + per-utterance PackMetaHost.
+        PackMetaHost meta1, meta2;
+        fillMasksFp16Packed((uint16_t*)b->m1s->buffer.contents, (uint16_t*)b->m1z->buffer.contents,
+                            r, core, halo, 10, 0, w1, items, n_items, false, meta1, b->sm1Spans, b->zm1Spans);
+        fillMasksFp16Packed((uint16_t*)b->m2s->buffer.contents, (uint16_t*)b->m2z->buffer.contents,
+                            r, core, halo, 60, crop, w2s, items, n_items, true, meta2, b->sm2Spans, b->zm2Spans);
 
-        float count1 = 0.0f, count2 = 0.0f;
-        for (int n = 0; n < r; ++n) { count1 += rowCounts1[n]; count2 += rowCounts2[n]; }
-
-        // 4. Style projections for all 48 AdaIN layers into single combined `gbAll` MTLBuffer.
+        // 4. Style projections for all 48 AdaIN layers x n_items into single combined `gbAll` MTLBuffer.
         uint8_t* gbBase = (uint8_t*)b->gbAll.contents;
         for (size_t i = 0; i < b->adain.size(); ++i) {
             const auto& ae = b->adain[i];
             int c = ae.channels;
-            float h[512];
-            vDSP_mmul(b->table.data() + ae.weight, 1, style128, 1, h, 1, vDSP_Length(2 * c), 1, 128);
-            const float* rcs = (c == 256) ? rowCounts1 : rowCounts2;
             float* gb = (float*)(gbBase + ae.gbOffset);
-            for (int k = 0; k < c; ++k) {
-                float alpha = b->table[ae.alpha + k];
-                gb[2 * k] = (1.0f + h[k] + b->table[ae.bias + k]) * alpha;
-                gb[2 * k + 1] = (h[c + k] + b->table[ae.bias + c + k]) * alpha;
+            for (int u = 0; u < n_items; ++u) {
+                float h[512];
+                vDSP_mmul(b->table.data() + ae.weight, 1, items[u].style128, 1, h, 1, vDSP_Length(2 * c), 1, 128);
+                float* gbu = gb + size_t(u) * 2 * c;
+                for (int k = 0; k < c; ++k) {
+                    float alpha = b->table[ae.alpha + k];
+                    gbu[2 * k] = (1.0f + h[k] + b->table[ae.bias + k]) * alpha;
+                    gbu[2 * k + 1] = (h[c + k] + b->table[ae.bias + c + k]) * alpha;
+                }
             }
-            std::memcpy(gb + 2 * c, rcs, size_t(r) * sizeof(float));
         }
 
         const bool cpuAdain = aneCpuAdainEnabled();
@@ -1465,7 +1851,7 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
         // Zero-allocation ResBlock executor using pre-bound Core ML StepBindings.
         auto runResblock = [&](const ResBlockPlan& pl, SharedTensor* smT, SharedTensor* zmT,
                                const std::vector<MaskSpan>& smSp, const std::vector<MaskSpan>& zmSp,
-                               float cnt, bool deferRes, SharedTensor*& outPtr, SharedTensor*& remPtr,
+                               const PackMetaHost& meta, bool deferRes, SharedTensor*& outPtr, SharedTensor*& remPtr,
                                std::string& eOut) -> bool {
             Chain* ch = pl.ch;
             SharedTensor* x = pl.start;
@@ -1474,16 +1860,16 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
                 SharedTensor* next = ch->ping[k % 2];
                 int d = pl.phaseD[k];
                 if (cpuAdain) {
-                    if (!b->cpuAdaSnake(x, ch->t1, smSp, zmSp, pl.gbOff1[k], cnt, pl.eps1[k], 1, d, pending)) return false;
+                    if (!b->cpuAdaSnake(x, ch->t1, smSp, zmSp, pl.gbOff1[k], meta, pl.eps1[k], 1, d, pending)) return false;
                 } else {
-                    if (!b->metalAdaSnake(ch->queue, x, ch->t1, smT, zmT, pl.gbOff1[k], cnt, pl.eps1[k], ch->partial, ch->ss, 1, d, pending, eOut)) return false;
+                    if (!b->metalAdaSnake(ch->queue, x, ch->t1, smT, zmT, pl.gbOff1[k], meta, pl.eps1[k], ch->partial, ch->ss, 1, d, pending, eOut)) return false;
                 }
                 pending = nullptr;
                 if (!pl.c1[k].run(eOut)) return false;
                 if (cpuAdain) {
-                    if (!b->cpuAdaSnake(next, ch->t1, smSp, zmSp, pl.gbOff2[k], cnt, pl.eps2[k], d, 1, nullptr)) return false;
+                    if (!b->cpuAdaSnake(next, ch->t1, smSp, zmSp, pl.gbOff2[k], meta, pl.eps2[k], d, 1, nullptr)) return false;
                 } else {
-                    if (!b->metalAdaSnake(ch->queue, next, ch->t1, smT, zmT, pl.gbOff2[k], cnt, pl.eps2[k], ch->partial, ch->ss, d, 1, nullptr, eOut)) return false;
+                    if (!b->metalAdaSnake(ch->queue, next, ch->t1, smT, zmT, pl.gbOff2[k], meta, pl.eps2[k], ch->partial, ch->ss, d, 1, nullptr, eOut)) return false;
                 }
                 if (!pl.c2[k].run(eOut)) return false;
                 if (b->residGpu) pending = x;
@@ -1507,6 +1893,8 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
         std::string n1Err;
         bool n1Ok = true;
         auto* runRbPtr = &runResblock;
+        const PackMetaHost* meta1Ptr = &meta1;
+        const PackMetaHost* meta2Ptr = &meta2;
         SharedTensor** xs2Ptr = &xs2;
         SharedTensor** xs2RemPtr = &xs2Rem;
         bool* n1OkPtr = &n1Ok;
@@ -1515,7 +1903,7 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
         dispatch_group_async(n1Grp, qGlob, ^{
             std::string e;
             if (!b->stepNc1.run(e) ||
-                !(*runRbPtr)(b->planNr1, b->m2s, b->m2z, b->sm2Spans, b->zm2Spans, count2, true, *xs2Ptr, *xs2RemPtr, e)) {
+                !(*runRbPtr)(b->planNr1, b->m2s, b->m2z, b->sm2Spans, b->zm2Spans, *meta2Ptr, true, *xs2Ptr, *xs2RemPtr, e)) {
                 *n1OkPtr = false;
                 *n1ErrPtr = e;
             }
@@ -1537,7 +1925,7 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
         });
         dispatch_group_async(s1PrepGrp, qGlob, ^{
             if (!b->stepNc0.run(*eNr0Ptr) ||
-                !(*runRbPtr)(b->planNr0, b->m1s, b->m1z, b->sm1Spans, b->zm1Spans, count1, true, *xs1Ptr, *xs1RemPtr, *eNr0Ptr)) {
+                !(*runRbPtr)(b->planNr0, b->m1s, b->m1z, b->sm1Spans, b->zm1Spans, *meta1Ptr, true, *xs1Ptr, *xs1RemPtr, *eNr0Ptr)) {
                 *okNr0Ptr = false;
             }
         });
@@ -1558,7 +1946,7 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
         // Lock-free 3-branch MRF + single fused 1-pass `join3` into `ys[0]` (`ch[0]->ping[0]`).
         auto runMrf = [&](int stageIdx, SharedTensor* smT, SharedTensor* zmT,
                           const std::vector<MaskSpan>& smSp, const std::vector<MaskSpan>& zmSp,
-                          float cnt, std::string& eOut) -> bool {
+                          const PackMetaHost& meta, std::string& eOut) -> bool {
             SharedTensor* ys[3] = {nullptr, nullptr, nullptr};
             SharedTensor* rems[3] = {nullptr, nullptr, nullptr};
             std::string errs[3];
@@ -1569,11 +1957,12 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
             bool* oksPtr = oks;
             const auto* smSpPtr = &smSp;
             const auto* zmSpPtr = &zmSp;
+            const PackMetaHost* metaPtr = &meta;
             dispatch_group_t g = dispatch_group_create();
             for (int j = 0; j < 3; ++j) {
                 const ResBlockPlan* plJ = &b->planRb[stageIdx * 3 + j];
                 dispatch_group_async(g, qGlob, ^{
-                    if (!(*runRbPtr)(*plJ, smT, zmT, *smSpPtr, *zmSpPtr, cnt, true, ysPtr[j], remsPtr[j], errsPtr[j])) {
+                    if (!(*runRbPtr)(*plJ, smT, zmT, *smSpPtr, *zmSpPtr, *metaPtr, true, ysPtr[j], remsPtr[j], errsPtr[j])) {
                         oksPtr[j] = false;
                     }
                 });
@@ -1589,7 +1978,7 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
             return b->metalJoin3(ys[0], rems[0], ys[1], rems[1], ys[2], rems[2], zmT, ys[0], eOut);
         };
 
-        if (!runMrf(0, b->m1s, b->m1z, b->sm1Spans, b->zm1Spans, count1, errStr)) {
+        if (!runMrf(0, b->m1s, b->m1z, b->sm1Spans, b->zm1Spans, meta1, errStr)) {
             dispatch_group_wait(n1Grp, DISPATCH_TIME_FOREVER);
             if (err_out) *err_out = dupErr(errStr);
             return -1;
@@ -1609,7 +1998,7 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
             if (err_out) *err_out = dupErr(errStr);
             return -1;
         }
-        if (!runMrf(1, b->m2s, b->m2z, b->sm2Spans, b->zm2Spans, count2, errStr)) {
+        if (!runMrf(1, b->m2s, b->m2z, b->sm2Spans, b->zm2Spans, meta2, errStr)) {
             if (err_out) *err_out = dupErr(errStr);
             return -1;
         }
@@ -1620,108 +2009,124 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
 
         const auto tIstft0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-        // 8. 256-frame L1/L2-tiled `cblas_sgemm` iSTFT writing directly to `out_audio` (eliminates ~62 MB/call allocs).
+        // 8. 256-frame L1/L2-tiled `cblas_sgemm` iSTFT writing directly to each item's `out_audio`.
         constexpr int bins = 11, nfft = 20, hop = 5, pad = 10, TILE = 256;
-        const int frames = harValid;
-        const int full = (frames - 1) * hop + nfft;
-        const int outSamples = valid_xpre * 300;
         const int span = core * 60;
         const uint16_t* logBase = (const uint16_t*)b->logits->buffer.contents;
-        const int parts = std::max(1, std::min(4, frames / 64));
-        const int per = (frames + parts - 1) / parts;
         const float* basis = getSharedMetal().istftBasis.data();
 
-        // 15-sample seam buffers between adjacent GCD workers (only 4 * 15 * 4 = 240 bytes each).
-        float headSeams[4][15] = {{0}};
-        float tailSeams[4][15] = {{0}};
-        float (*headPtr)[15] = headSeams;
-        float (*tailPtr)[15] = tailSeams;
+        auto runIstftOne = [&](int u, int maxParts) {
+            const AnePackedItem& it = items[u];
+            const int frames = it.valid_xpre * 60 + 1;
+            const int full = (frames - 1) * hop + nfft;
+            const int outSamples = it.valid_xpre * 300;
+            const int localRows = it.row_count;
+            const int rowStart = it.row_start;
+            float* out_audio = it.out_audio;
+            const int parts = std::max(1, std::min(maxParts, frames / 64));
+            const int per = (frames + parts - 1) / parts;
 
-        dispatch_apply(parts, qGlob, ^(size_t part) {
-            const int pIdx = int(part);
-            const int f0 = pIdx * per;
-            const int f1 = std::min(frames, f0 + per);
-            if (f0 >= f1) return;
+            float headSeams[4][15] = {{0}};
+            float tailSeams[4][15] = {{0}};
+            float (*headPtr)[15] = headSeams;
+            float (*tailPtr)[15] = tailSeams;
 
-            // Disjoint untrimmed range owned exclusively by this worker in `out_audio`.
-            const int ownLo = (pIdx == 0) ? 0 : (f0 * hop + 15);
-            const int ownHi = (pIdx + 1 == parts) ? full : (f1 * hop);
-            const int clrLo = std::max(0, ownLo - pad);
-            const int clrHi = std::min(outSamples, ownHi - pad);
-            if (clrLo < clrHi) std::memset(out_audio + clrLo, 0, size_t(clrHi - clrLo) * sizeof(float));
+            auto doPart = ^(size_t part) {
+                const int pIdx = int(part);
+                const int f0 = pIdx * per;
+                const int f1 = std::min(frames, f0 + per);
+                if (f0 >= f1) return;
 
-            // L1/L2-resident reusable tile buffers (~115 KB total on stack).
-            float spec[2 * bins * TILE];
-            float mag[bins * TILE];
-            float phase[bins * TILE];
-            float cosP[bins * TILE];
-            float sinP[bins * TILE];
-            float coef[2 * bins * TILE];
-            float frameSamples[nfft * TILE];
+                const int ownLo = (pIdx == 0) ? 0 : (f0 * hop + 15);
+                const int ownHi = (pIdx + 1 == parts) ? full : (f1 * hop);
+                const int clrLo = std::max(0, ownLo - pad);
+                const int clrHi = std::min(outSamples, ownHi - pad);
+                if (clrLo < clrHi) std::memset(out_audio + clrLo, 0, size_t(clrHi - clrLo) * sizeof(float));
 
-            for (int tf0 = f0; tf0 < f1; tf0 += TILE) {
-                const int tf1 = std::min(f1, tf0 + TILE);
-                const int nt = tf1 - tf0;
-                std::memset(spec, 0, size_t(2 * bins * nt) * sizeof(float));
-                for (int c = 0; c < 2 * bins; ++c) {
-                    for (int rn = 0; rn < r; ++rn) {
-                        int lo = std::max(tf0, rn * span);
-                        int hi = std::min(tf1, (rn == r - 1) ? frames : std::min((rn + 1) * span, frames));
-                        if (hi <= lo) continue;
-                        int j0 = lo - (rn * core - halo) * 60 - crop;
-                        int cnt = hi - lo;
-                        vImage_Buffer s = {(void*)(logBase + (size_t(rn) * 22 + c) * w2s + j0), 1, (vImagePixelCount)cnt, size_t(cnt) * 2};
-                        vImage_Buffer d = {spec + size_t(c) * nt + (lo - tf0), 1, (vImagePixelCount)cnt, size_t(cnt) * 4};
-                        vImageConvert_Planar16FtoPlanarF(&s, &d, kvImageNoFlags);
+                float spec[2 * bins * TILE];
+                float mag[bins * TILE];
+                float phase[bins * TILE];
+                float cosP[bins * TILE];
+                float sinP[bins * TILE];
+                float coef[2 * bins * TILE];
+                float frameSamples[nfft * TILE];
+
+                for (int tf0 = f0; tf0 < f1; tf0 += TILE) {
+                    const int tf1 = std::min(f1, tf0 + TILE);
+                    const int nt = tf1 - tf0;
+                    std::memset(spec, 0, size_t(2 * bins * nt) * sizeof(float));
+                    for (int c = 0; c < 2 * bins; ++c) {
+                        for (int rn = 0; rn < localRows; ++rn) {
+                            int lo = std::max(tf0, rn * span);
+                            int hi = std::min(tf1, (rn == localRows - 1) ? frames : std::min((rn + 1) * span, frames));
+                            if (hi <= lo) continue;
+                            int j0 = lo - (rn * core - halo) * 60 - crop;
+                            int cnt = hi - lo;
+                            int gRn = rowStart + rn;
+                            vImage_Buffer s = {(void*)(logBase + (size_t(gRn) * 22 + c) * w2s + j0), 1, (vImagePixelCount)cnt, size_t(cnt) * 2};
+                            vImage_Buffer d = {spec + size_t(c) * nt + (lo - tf0), 1, (vImagePixelCount)cnt, size_t(cnt) * 4};
+                            vImageConvert_Planar16FtoPlanarF(&s, &d, kvImageNoFlags);
+                        }
                     }
-                }
-                int n = bins * nt;
-                vvexpf(mag, spec, &n);
-                vvsinf(phase, spec + n, &n);
-                vvsincosf(sinP, cosP, phase, &n);
-                vDSP_vmul(mag, 1, cosP, 1, coef, 1, vDSP_Length(n));
-                vDSP_vmul(mag, 1, sinP, 1, coef + n, 1, vDSP_Length(n));
+                    int n = bins * nt;
+                    vvexpf(mag, spec, &n);
+                    vvsinf(phase, spec + n, &n);
+                    vvsincosf(sinP, cosP, phase, &n);
+                    vDSP_vmul(mag, 1, cosP, 1, coef, 1, vDSP_Length(n));
+                    vDSP_vmul(mag, 1, sinP, 1, coef + n, 1, vDSP_Length(n));
 
-                // [20, 22] x [22, nt] -> [20, nt] via Accelerate AMX/SME SGEMM
-                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, nfft, nt, 2 * bins, 1.0f, basis, 2 * bins, coef, nt, 0.0f, frameSamples, nt);
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, nfft, nt, 2 * bins, 1.0f, basis, 2 * bins, coef, nt, 0.0f, frameSamples, nt);
 
-                const int uMin = tf0 * hop;
-                const int uMax = (tf1 - 1) * hop + nfft;
-                if (uMin >= ownLo && uMax <= ownHi && uMin >= pad && uMax <= outSamples + pad) {
-                    // Fast interior path: zero branches, 20 strided vDSP_vadd straight into out_audio!
-                    for (int i = 0; i < nfft; ++i) {
-                        float* dst = out_audio + (tf0 * hop + i - pad);
-                        vDSP_vadd(dst, hop, frameSamples + size_t(i) * nt, 1, dst, hop, vDSP_Length(nt));
-                    }
-                } else {
-                    for (int i = 0; i < nfft; ++i) {
-                        const float* src = frameSamples + size_t(i) * nt;
-                        for (int k = 0; k < nt; ++k) {
-                            int u = (tf0 + k) * hop + i;
-                            float val = src[k];
-                            if (u >= ownLo && u < ownHi) {
-                                int oi = u - pad;
-                                if (oi >= 0 && oi < outSamples) out_audio[oi] += val;
-                            } else if (pIdx > 0 && u >= f0 * hop && u < f0 * hop + 15) {
-                                headPtr[pIdx][u - f0 * hop] += val;
-                            } else if (pIdx + 1 < parts && u >= f1 * hop && u < f1 * hop + 15) {
-                                tailPtr[pIdx][u - f1 * hop] += val;
+                    const int uMin = tf0 * hop;
+                    const int uMax = (tf1 - 1) * hop + nfft;
+                    if (uMin >= ownLo && uMax <= ownHi && uMin >= pad && uMax <= outSamples + pad) {
+                        for (int i = 0; i < nfft; ++i) {
+                            float* dst = out_audio + (tf0 * hop + i - pad);
+                            vDSP_vadd(dst, hop, frameSamples + size_t(i) * nt, 1, dst, hop, vDSP_Length(nt));
+                        }
+                    } else {
+                        for (int i = 0; i < nfft; ++i) {
+                            const float* src = frameSamples + size_t(i) * nt;
+                            for (int k = 0; k < nt; ++k) {
+                                int uu = (tf0 + k) * hop + i;
+                                float val = src[k];
+                                if (uu >= ownLo && uu < ownHi) {
+                                    int oi = uu - pad;
+                                    if (oi >= 0 && oi < outSamples) out_audio[oi] += val;
+                                } else if (pIdx > 0 && uu >= f0 * hop && uu < f0 * hop + 15) {
+                                    headPtr[pIdx][uu - f0 * hop] += val;
+                                } else if (pIdx + 1 < parts && uu >= f1 * hop && uu < f1 * hop + 15) {
+                                    tailPtr[pIdx][uu - f1 * hop] += val;
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            };
 
-        // Merge the <= 3 tiny 15-sample seams between adjacent workers.
-        for (int pIdx = 0; pIdx + 1 < parts; ++pIdx) {
-            int seamU0 = std::min(frames, (pIdx + 1) * per) * hop;
-            for (int s = 0; s < 15; ++s) {
-                int oi = seamU0 + s - pad;
-                if (oi >= 0 && oi < outSamples) {
-                    out_audio[oi] = tailSeams[pIdx][s] + headSeams[pIdx + 1][s];
+            if (parts == 1) {
+                doPart(0);
+            } else {
+                dispatch_apply(parts, qGlob, doPart);
+                for (int pIdx = 0; pIdx + 1 < parts; ++pIdx) {
+                    int seamU0 = std::min(frames, (pIdx + 1) * per) * hop;
+                    for (int s = 0; s < 15; ++s) {
+                        int oi = seamU0 + s - pad;
+                        if (oi >= 0 && oi < outSamples) {
+                            out_audio[oi] = tailSeams[pIdx][s] + headSeams[pIdx + 1][s];
+                        }
+                    }
                 }
             }
+        };
+
+        if (n_items == 1) {
+            runIstftOne(0, 4);
+        } else {
+            auto* runIstftPtr = &runIstftOne;
+            dispatch_apply(n_items, qGlob, ^(size_t u) {
+                (*runIstftPtr)(int(u), 1);
+            });
         }
 
         if (prof) {
@@ -1733,6 +2138,25 @@ int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
         }
         return 0;
     }
+}
+
+int ane_bucket_synthesize(AneBucket* b, const float* xpre_nlc, int valid_xpre,
+                          const float* har_nlc, int har_frames, const float* style128,
+                          float* out_audio, char** err_out) {
+    if (!b) {
+        if (err_out) *err_out = dupErr("null bucket");
+        return -1;
+    }
+    AnePackedItem single;
+    single.xpre_nlc = xpre_nlc;
+    single.valid_xpre = valid_xpre;
+    single.har_nlc = har_nlc;
+    single.har_frames = har_frames;
+    single.style128 = style128;
+    single.out_audio = out_audio;
+    single.row_start = 0;
+    single.row_count = b->rows;
+    return ane_bucket_synthesize_packed(b, &single, 1, err_out);
 }
 
 } // extern "C"
